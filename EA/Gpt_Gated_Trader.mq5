@@ -625,69 +625,49 @@ bool OpenSell_Market(double lots, double sl_price, double tp_price, const string
    return true;
 }
 
+//+------------------------------------------------------------------+
+//| ManagePosition: Håndterer Stop Loss, Take Profit og Lukning      |
+//+------------------------------------------------------------------+
 void ManagePosition(const string setupId, const string action, double sl, double tp1, double tp2)
 {
-   if(!SelectPositionByComment(setupId))
+   if(!SelectPositionByComment(setupId)) return;
+
+   double currentSl = PositionGetDouble(POSITION_SL);
+   double currentTp = PositionGetDouble(POSITION_TP);
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   
+   // Hent mæglerens minimumsafstand i points
+   int stopLevel = (int)SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL);
+   double minDistance = stopLevel * _Point;
+
+   double targetSl = NormalizeDouble(sl, _Digits);
+   double targetTp = NormalizeDouble(tp1, _Digits);
+
+   // SIKKERHED: Tjek om SL er for tæt på prisen
+   if(PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_SELL)
    {
-      Print("⚠ Setup ", setupId, ": 'active' in plan, but no position found.");
-      return;
-   }
-
-   double currentVolume = PositionGetDouble(POSITION_VOLUME);
-   double currentSl     = PositionGetDouble(POSITION_SL);
-   double currentTp     = PositionGetDouble(POSITION_TP);
-
-   bool partialCloseExecuted = false;
-
-   if(action == "close")
-   {
-      if(trade.PositionClose(_Symbol))
-         Print("✅ Position ", setupId, ": Closed (ACTION: close).");
-      else
-         Print("❌ Close error: ", trade.ResultRetcode(), " / ", trade.ResultComment());
-      return;
-   }
-
-   if(action == "take_partial")
-   {
-      double partialVolume = NormalizeDouble(currentVolume * 0.5, 2);
-      if(partialVolume >= LotSize)
-      {
-         if(trade.PositionClosePartial(_Symbol, partialVolume))
-         {
-            Print("✅ Position ", setupId, ": Partial close executed. Vol=", partialVolume);
-            partialCloseExecuted = true;
-         }
-         else
-         {
-            Print("❌ Partial close error: ", trade.ResultRetcode(), " / ", trade.ResultComment());
-         }
+      // I en SELL skal SL være mindst 'minDistance' OVER ask-prisen
+      if(targetSl > 0 && targetSl < ask + minDistance) {
+         Print("⚠ SL for tæt på pris (StopLevel). Skipper modify.");
+         return; 
       }
-      else
-      {
-         Print("ℹ Position ", setupId, ": Not enough volume for partial close.");
+   }
+   else // BUY
+   {
+      // I en BUY skal SL være mindst 'minDistance' UNDER bid-prisen
+      if(targetSl > 0 && targetSl > bid - minDistance) {
+         Print("⚠ SL for tæt på pris (StopLevel). Skipper modify.");
+         return;
       }
    }
 
-   sl  = NormalizeDouble(sl, _Digits);
-   tp1 = NormalizeDouble(tp1, _Digits);
-   tp2 = NormalizeDouble(tp2, _Digits);
-
-   double targetSl = sl;
-   double targetTp = tp1;
-
-   if(partialCloseExecuted && tp2 > 0.0)
+   if(targetSl > 0 && (MathAbs(targetSl - currentSl) > _Point))
    {
-      targetTp = tp2;
-      Print("ℹ Position ", setupId, ": Move TP to TP2=", targetTp);
-   }
-
-   if(targetSl != currentSl || targetTp != currentTp)
-   {
-      if(trade.PositionModify(PositionGetString(POSITION_SYMBOL), targetSl, targetTp))
-         Print("✅ Position ", setupId, ": SL/TP updated. SL=", targetSl, " TP=", targetTp);
+      if(trade.PositionModify(_Symbol, targetSl, targetTp))
+         Print("✅ SL opdateret.");
       else
-         Print("❌ Modify error: ", trade.ResultRetcode(), " / ", trade.ResultComment());
+         Print("❌ Modify fejl: ", trade.ResultRetcode(), " SL=", targetSl);
    }
 }
 
@@ -1104,3 +1084,5 @@ void OnTick()
       return;
    }
 }
+
+
