@@ -1,3 +1,9 @@
+Her er det opdaterede afsnit til din README. Jeg har tilføjet en sektion, der specifikt forklarer, hvordan man kommunikerer direkte med AI'en for at injicere nye regler ("Memory injection"), som den husker på tværs af genstart via `chat_history.json`.
+
+Her er det færdige udkast (på engelsk, som du bad om til README'en):
+
+---
+
 # OpenAiTrader
 
 **OpenAiTrader** is a hybrid trading system that combines algorithmic signal detection with AI-powered validation and trade management. It acts as a GPT-controlled evolution of a "Replica" strategy, stripping away grid-trading logic in favor of a single, high-probability trade approach managed by OpenAI's GPT models.
@@ -34,6 +40,29 @@ The C# console application acts as the "brain." It hosts a local HTTP server and
 
 
 
+## 🧠 Chat & Custom Rules (Memory Injection)
+
+The C# Engine maintains a persistent `ChatSession` stored in `chat_history.json`. This allows the AI to "remember" context and custom rules even after you restart the program.
+
+You can inject new trading rules (e.g., risk management adjustments, bias overrides) dynamically using a `cURL` command to the `/chat` endpoint.
+
+**Example: Telling the AI to avoid trading on Fridays**
+Open your terminal and send a POST request:
+
+```bash
+curl -X POST -H "Content-Type: text/plain" -d "System Rule Update: From now on, do not approve any new candidates on Fridays after 12:00 UTC." http://127.0.0.1:8080/chat
+
+```
+
+**Example: Changing Risk Appetite**
+
+```bash
+curl -X POST -H "Content-Type: text/plain" -d "Update: Be more conservative. Only approve trades where the M15 trend aligns perfectly with the M1 signal." http://127.0.0.1:8080/chat
+
+```
+
+The AI will respond to confirm receipt, and this instruction will be saved in `chat_history.json`, influencing all future decisions.
+
 ## 🚀 Workflow
 
 1. **Scanning:** MT5 detects a technical setup on the M1 chart.
@@ -67,11 +96,3 @@ The C# console application acts as the "brain." It hosts a local HTTP server and
 * `OpenAIApiKey`: Your OpenAI API key.
 * `OpenAIModel`: Recommended `gpt-4o-mini` for speed and cost efficiency.
 * `HttpPrefix`: Listener address (Default: `http://127.0.0.1:8080/`).
-
-## 🛡 Features & Safety
-
-* **Token Optimization:** The C# engine calculates price distance before calling GPT. If the price hasn't moved significantly (e.g., < 0.5 points on Gold), the API call is skipped to save costs.
-* **News Filter:** Built-in integration with MT5 Calendar to block trades before High Impact news.
-* **Non-Blocking Server:** Uses asynchronous threading (`Fire-and-Forget`) for price updates to prevent EA timeouts (Error 1001) during AI processing.
-
-*Trading Forex and CFDs involves significant risk. This software is for educational and experimental purposes only. Use at your own risk.*
