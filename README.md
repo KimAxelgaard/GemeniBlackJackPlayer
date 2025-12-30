@@ -1,9 +1,3 @@
-Here is a polished and professional `README.md` based on your project details and the code we have worked on.
-
-I have structured it to clearly separate the responsibilities of the EA (Client) and the C# Application (Server), while accurately describing the new runtime management logic.
-
----
-
 # OpenAiTrader
 
 **OpenAiTrader** is a hybrid trading system that combines algorithmic signal detection with AI-powered validation and trade management. It acts as a GPT-controlled evolution of a "Replica" strategy, stripping away grid-trading logic in favor of a single, high-probability trade approach managed by OpenAI's GPT models.
@@ -79,7 +73,5 @@ The C# console application acts as the "brain." It hosts a local HTTP server and
 * **Token Optimization:** The C# engine calculates price distance before calling GPT. If the price hasn't moved significantly (e.g., < 0.5 points on Gold), the API call is skipped to save costs.
 * **News Filter:** Built-in integration with MT5 Calendar to block trades before High Impact news.
 * **Non-Blocking Server:** Uses asynchronous threading (`Fire-and-Forget`) for price updates to prevent EA timeouts (Error 1001) during AI processing.
-
-## ⚠️ Disclaimer
 
 *Trading Forex and CFDs involves significant risk. This software is for educational and experimental purposes only. Use at your own risk.*
