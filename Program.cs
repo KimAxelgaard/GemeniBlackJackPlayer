@@ -21,7 +21,7 @@ namespace OpenAiEATrader
         // Token-besparelse variabler
         private static double _lastGptEvaluatedPrice = 0.0;
         private static DateTime _lastGptCallTime = DateTime.MinValue;
-        private const double PriceChangeThreshold = 0.50; // Flyt på 0.5 point (5 pips på guld) før nyt kald
+        //private const double PriceChangeThreshold = 0.50; // Flyt på 0.5 point (5 pips på guld) før nyt kald
 
         private static ChatClient _chatClient = null!;
         private static ChatSession _chatSession = null!;
@@ -63,26 +63,22 @@ namespace OpenAiEATrader
         // ÆNDRET: Denne metode returnerer nu straks, mens GPT arbejder i baggrunden
         private static Task OnPriceReceived(double price, DateTime time)
         {
-            // Vi starter en baggrunds-task til det tunge arbejde
             _ = Task.Run(async () =>
             {
                 try
                 {
-                    // 1. Tjek om vi skal spare tokens (SKIP logik)
                     double change = Math.Abs(price - _lastGptEvaluatedPrice);
                     bool timeElapsed = (DateTime.Now - _lastGptCallTime).TotalMinutes > 5;
 
-                    if (change < PriceChangeThreshold && !timeElapsed)
+                    if (change < _cfg.PriceChangeThreshold && !timeElapsed)
                     {
-                        return; // Spar tokens, gør intet
+                        return;
                     }
 
-                    // 2. Hent snapshot af planen
                     string planSnapshot;
                     lock (_planLock) planSnapshot = _currentPlanJson;
 
-                    // 3. Kald GPT (Dette tager tid, men nu blokerer det ikke serveren!)
-                    var newPlan = await TradingEngine.UpdatePlanAsync(
+                    var newPlanJson = await TradingEngine.UpdatePlanAsync(
                         _chatClient,
                         _chatSession,
                         planSnapshot,
@@ -91,15 +87,31 @@ namespace OpenAiEATrader
                         _cfg.CustomInstructionsPlanUpdate ?? ""
                     );
 
-                    // 4. Opdater planen hvis GPT har ændret noget
-                    if (newPlan != planSnapshot)
+                    if (newPlanJson != planSnapshot)
                     {
+                        // --- SIKKERHEDS-CHECK START ---
+                        var currentPlan = JsonHelper.DeserializeTradePlan(planSnapshot);
+                        var newPlan = JsonHelper.DeserializeTradePlan(newPlanJson);
+
+                        bool hadActiveTrade = currentPlan != null && currentPlan.Setups.Any(s => s.IsActive);
+                        bool newIsInvalid = newPlan == null || newPlan.Setups.Count == 0;
+
+                        // Hvis vi havde en aktiv handel, men den nye plan er tom eller korrupt:
+                        if (hadActiveTrade && newIsInvalid)
+                        {
+                            Console.ForegroundColor = ConsoleColor.Red;
+                            Console.WriteLine($"[Sikkerhed] GPT forsøgte at slette en AKTIV handel. Handling afvist.");
+                            Console.ResetColor();
+                            return; // Stop her, gem ikke den tomme plan!
+                        }
+                        // --- SIKKERHEDS-CHECK SLUT ---
+
                         _lastGptEvaluatedPrice = price;
                         _lastGptCallTime = DateTime.Now;
 
                         lock (_planLock)
                         {
-                            _currentPlanJson = newPlan;
+                            _currentPlanJson = newPlanJson;
                             File.WriteAllText(TradePlanFile, _currentPlanJson);
                         }
                         Console.WriteLine($"[Runtime] GPT opdaterede TradePlan ved pris {price}");
@@ -111,7 +123,6 @@ namespace OpenAiEATrader
                 }
             });
 
-            // Returner straks så HTTP serveren kan svare "OK" til EA'en med det samme
             return Task.CompletedTask;
         }
 
@@ -220,6 +231,9 @@ namespace OpenAiEATrader
             public string OpenAIApiKey { get; set; } = "";
             public string? SystemPrompt { get; set; } = "Du er en trading-assistent...";
             public string? CustomInstructionsPlanUpdate { get; set; } = "";
+
+            // NY: Standard er 0.50 (Guld), men kan overskrives i JSON
+            public double PriceChangeThreshold { get; set; } = 0.50;
         }
     }
 }
