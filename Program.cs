@@ -2,7 +2,7 @@
 using System;
 using System.Globalization;
 using System.IO;
-using System.Linq; // VIGTIGT: Denne manglede måske i din version
+using System.Linq;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Tasks;
@@ -18,10 +18,8 @@ namespace OpenAiEATrader
         private static readonly object _planLock = new();
         private static string _currentPlanJson = "{\"setups\":[]}";
 
-        // Token-besparelse variabler
         private static double _lastGptEvaluatedPrice = 0.0;
         private static DateTime _lastGptCallTime = DateTime.MinValue;
-        //private const double PriceChangeThreshold = 0.50; // Flyt på 0.5 point (5 pips på guld) før nyt kald
 
         private static ChatClient _chatClient = null!;
         private static ChatSession _chatSession = null!;
@@ -35,7 +33,7 @@ namespace OpenAiEATrader
             var apiKey = Environment.GetEnvironmentVariable("OPENAI_API_KEY") ?? _cfg.OpenAIApiKey;
             if (string.IsNullOrWhiteSpace(apiKey))
             {
-                Console.WriteLine("Fejl: OpenAI API Key mangler i config eller miljøvariable.");
+                Console.WriteLine("Fejl: OpenAI API Key mangler.");
                 return;
             }
 
@@ -47,7 +45,7 @@ namespace OpenAiEATrader
 
             var server = new HttpPriceServer(
                 _cfg.HttpPrefix,
-                onPriceReceived: OnPriceReceived, // Denne er nu non-blocking
+                onPriceReceived: OnPriceReceived,
                 getCurrentPlanJson: () => { lock (_planLock) return _currentPlanJson; },
                 onManualRefresh: async () => "Refreshed",
                 onChatReceived: async (msg) => await _chatSession.SendAsync(msg),
@@ -59,8 +57,6 @@ namespace OpenAiEATrader
             await server.StartAsync();
         }
 
-        // --- Logikken til prisopdatering (POST / fra EA) ---
-        // ÆNDRET: Denne metode returnerer nu straks, mens GPT arbejder i baggrunden
         private static Task OnPriceReceived(double price, DateTime time)
         {
             _ = Task.Run(async () =>
@@ -70,41 +66,35 @@ namespace OpenAiEATrader
                     double change = Math.Abs(price - _lastGptEvaluatedPrice);
                     bool timeElapsed = (DateTime.Now - _lastGptCallTime).TotalMinutes > 5;
 
-                    if (change < _cfg.PriceChangeThreshold && !timeElapsed)
-                    {
-                        return;
-                    }
+                    if (change < _cfg.PriceChangeThreshold && !timeElapsed) return;
 
                     string planSnapshot;
                     lock (_planLock) planSnapshot = _currentPlanJson;
 
                     var newPlanJson = await TradingEngine.UpdatePlanAsync(
-                        _chatClient,
-                        _chatSession,
-                        planSnapshot,
-                        price,
-                        time,
-                        _cfg.CustomInstructionsPlanUpdate ?? ""
+                        _chatClient, _chatSession, planSnapshot, price, time, _cfg.CustomInstructionsPlanUpdate ?? ""
                     );
 
                     if (newPlanJson != planSnapshot)
                     {
-                        // --- SIKKERHEDS-CHECK START ---
-                        var currentPlan = JsonHelper.DeserializeTradePlan(planSnapshot);
                         var newPlan = JsonHelper.DeserializeTradePlan(newPlanJson);
 
-                        bool hadActiveTrade = currentPlan != null && currentPlan.Setups.Any(s => s.IsActive);
-                        bool newIsInvalid = newPlan == null || newPlan.Setups.Count == 0;
+                        // --- RETTELSE: VISER TANKERNE I KONSOL VED OPDATERING ---
+                        if (newPlan != null && !string.IsNullOrEmpty(newPlan.OverallSummary))
+                        {
+                            Console.ForegroundColor = ConsoleColor.Cyan;
+                            Console.WriteLine($"[GPT Tanker - Update] {newPlan.OverallSummary}");
+                            Console.ResetColor();
+                        }
 
-                        // Hvis vi havde en aktiv handel, men den nye plan er tom eller korrupt:
-                        if (hadActiveTrade && newIsInvalid)
+                        var currentPlan = JsonHelper.DeserializeTradePlan(planSnapshot);
+                        if (currentPlan != null && currentPlan.Setups.Any(s => s.IsActive) && (newPlan == null || newPlan.Setups.Count == 0))
                         {
                             Console.ForegroundColor = ConsoleColor.Red;
-                            Console.WriteLine($"[Sikkerhed] GPT forsøgte at slette en AKTIV handel. Handling afvist.");
+                            Console.WriteLine("[Sikkerhed] GPT forsøgte at slette en AKTIV handel. Afvist.");
                             Console.ResetColor();
-                            return; // Stop her, gem ikke den tomme plan!
+                            return;
                         }
-                        // --- SIKKERHEDS-CHECK SLUT ---
 
                         _lastGptEvaluatedPrice = price;
                         _lastGptCallTime = DateTime.Now;
@@ -114,73 +104,29 @@ namespace OpenAiEATrader
                             _currentPlanJson = newPlanJson;
                             File.WriteAllText(TradePlanFile, _currentPlanJson);
                         }
-                        Console.WriteLine($"[Runtime] GPT opdaterede TradePlan ved pris {price}");
+                        Console.WriteLine($"[Runtime] Plan opdateret ved {price}");
                     }
                 }
-                catch (Exception ex)
-                {
-                    Console.WriteLine($"[Background Error] Fejl i GPT update: {ex.Message}");
-                }
+                catch (Exception ex) { Console.WriteLine($"[Error] {ex.Message}"); }
             });
-
             return Task.CompletedTask;
         }
 
         private static async Task<string> OnCandidateReceived(string json)
         {
-            Console.WriteLine("\n[EA] Ny kandidat modtaget. Sender til GPT...");
-            var newPlanJson = await TradingEngine.ValidateCandidateAsync(_chatClient, _chatSession, json, _cfg.SystemPrompt ?? "");
+            Console.WriteLine("\n[EA] Ny kandidat modtaget...");
+            var newPlanJson = await TradingEngine.ValidateCandidateAsync(_chatClient, _chatSession, json);
 
             lock (_planLock)
             {
-                // 1. Analyser den NYE plan (fra GPT)
                 var newPlan = JsonHelper.DeserializeTradePlan(newPlanJson);
-                bool newHasSetup = newPlan != null && newPlan.Setups.Count > 0;
-
-                // 2. Analyser den NUVÆRENDE plan (i filen)
-                var currentPlan = JsonHelper.DeserializeTradePlan(_currentPlanJson);
-                bool currentIsWaiting = currentPlan != null &&
-                                        currentPlan.Setups.Any(s => s.Status.Equals("waiting", StringComparison.OrdinalIgnoreCase));
-
-                // 3. BESKYTTELSES-LOGIK:
-                // Hvis vi allerede har en handel, der venter på at blive samlet op af EA ("waiting"),
-                // og GPT bare har sendt en afvisning (tom liste) nu...
-                // SÅ BEHOLD DEN GAMLE PLAN! Ellers sletter vi signalet før EA ser det.
-                if (currentIsWaiting && !newHasSetup)
+                if (newPlan != null)
                 {
-                    Console.ForegroundColor = ConsoleColor.Yellow;
-                    Console.WriteLine($"[System] IGNORERER NY AFVISNING. Beholder eksisterende 'waiting' setup: {currentPlan?.Setups[0].Id}");
+                    Console.ForegroundColor = ConsoleColor.Cyan;
+                    Console.WriteLine($"[GPT Tanker] {newPlan.OverallSummary}");
                     Console.ResetColor();
-
-                    // Returner den gamle plan til EA'en (hvis den venter på svar på POST requesten)
-                    // Men vigtigst: Vi rører ikke filen tradeplan.json!
-                    return _currentPlanJson;
                 }
 
-                // Ellers: Vis hvad GPT tænkte
-                try
-                {
-                    if (newPlan != null)
-                    {
-                        Console.ForegroundColor = ConsoleColor.Cyan;
-                        Console.WriteLine($"[GPT Tanker] {newPlan.OverallSummary}");
-
-                        if (newHasSetup)
-                        {
-                            Console.ForegroundColor = ConsoleColor.Green;
-                            Console.WriteLine($"[GPT] GODKENDT! Oprettet setup: {newPlan.Setups[0].Id}");
-                        }
-                        else
-                        {
-                            Console.ForegroundColor = ConsoleColor.Yellow;
-                            Console.WriteLine($"[GPT] AFVIST. Ingen setups oprettet.");
-                        }
-                        Console.ResetColor();
-                    }
-                }
-                catch { }
-
-                // Gem den nye plan
                 _currentPlanJson = newPlanJson;
                 File.WriteAllText(TradePlanFile, _currentPlanJson);
             }
@@ -189,8 +135,6 @@ namespace OpenAiEATrader
 
         private static Task OnTradeFeedback(TradeFeedback fb)
         {
-            Console.WriteLine($"[EA Feedback] Setup {fb.setupId} er nu {fb.status} ved {fb.price}");
-
             lock (_planLock)
             {
                 var plan = JsonHelper.DeserializeTradePlan(_currentPlanJson);
@@ -198,24 +142,14 @@ namespace OpenAiEATrader
                 {
                     if (fb.status.Equals("closed", StringComparison.OrdinalIgnoreCase))
                     {
-                        // AGGRESSIV RETTELSE:
-                        // Vi fjerner ALLE setups der enten matcher ID'et ELLER allerede er markeret som closed.
-                        // Dette sikrer at listen bliver 100% tom: []
-                        plan.Setups.RemoveAll(s =>
-                            s.Id.Equals(fb.setupId, StringComparison.OrdinalIgnoreCase) ||
-                            s.Status.Equals("closed", StringComparison.OrdinalIgnoreCase)
-                        );
-
-                        Console.WriteLine($"[System] TradePlan ryddet op. Alle lukkede setups fjernet.");
+                        plan.Setups.RemoveAll(s => s.Id.Equals(fb.setupId, StringComparison.OrdinalIgnoreCase) || s.Status.Equals("closed", StringComparison.OrdinalIgnoreCase));
+                        Console.WriteLine($"[System] Handel LUKKET og FJERNET: {fb.setupId}");
                     }
                     else
                     {
-                        // Opdater status (f.eks. til "active") hvis den ikke er lukket
                         var setup = plan.Setups.FirstOrDefault(s => s.Id.Equals(fb.setupId, StringComparison.OrdinalIgnoreCase));
                         if (setup != null) setup.Status = fb.status;
                     }
-
-                    // Gem den opdaterede (og potentielt tomme) plan
                     _currentPlanJson = JsonSerializer.Serialize(plan, new JsonSerializerOptions { WriteIndented = true });
                     File.WriteAllText(TradePlanFile, _currentPlanJson);
                 }
@@ -241,8 +175,6 @@ namespace OpenAiEATrader
             public string OpenAIApiKey { get; set; } = "";
             public string? SystemPrompt { get; set; } = "Du er en trading-assistent...";
             public string? CustomInstructionsPlanUpdate { get; set; } = "";
-
-            // NY: Standard er 0.50 (Guld), men kan overskrives i JSON
             public double PriceChangeThreshold { get; set; } = 0.50;
         }
     }

@@ -12,9 +12,6 @@ namespace OpenAiEATrader
     {
         private const double MIN_RR = 1.20;
 
-        // =========================================================
-        // 1) Runtime Justering (Break Even / Trailing SL)
-        // =========================================================
         public static async Task<string> UpdatePlanAsync(
             ChatClient chatClient,
             ChatSession chatSession,
@@ -24,33 +21,29 @@ namespace OpenAiEATrader
             string customInstructions = "")
         {
             var plan = JsonHelper.DeserializeTradePlan(currentPlanJson);
-
             if (plan == null || !plan.Setups.Any(s => s.IsActive))
                 return currentPlanJson;
 
             var activeSetup = plan.Setups.First(s => s.IsActive);
-            string news = NewsManager.GetNewsAsText();
 
-            // SIKKERHED: Vi afrunder priser til 5 decimaler for at undgå 'Invalid Stops'
             double safeEntry = Math.Round(activeSetup.EntryFrom, 5);
             string entryStr = safeEntry.ToString(CultureInfo.InvariantCulture);
             string currentPriceStr = Math.Round(currentPrice, 5).ToString(CultureInfo.InvariantCulture);
 
-            // VI HÆVER TÆRSKLEN FOR AT UNDGÅ STOPLEVEL FEJL
-            // Guld: 1.5 point | Valuta: 20 pips (0.00020)
-            //string threshold = plan.Symbol.Contains("XAU") ? "1.5 point" : "20 pips (0.00020)";
+            // Tærskler: Guld 0.5 | Valuta 5 pips
             string threshold = plan.Symbol.Contains("XAU") ? "0.5 point" : "5 pips (0.00005)";
 
             string prompt = $@"
 DU OVERVÅGER EN AKTIV HANDEL: {activeSetup.Id}
 Symbol: {plan.Symbol} | Retning: {activeSetup.Direction}
-Entry: {entryStr} | Nuværende Pris: {currentPriceStr}
+Entry: {entryStr} | Nu: {currentPriceStr}
+SL: {activeSetup.StopLoss} | TP: {activeSetup.TakeProfit1}
 
 OPGAVE:
-1. Flyt KUN stopLoss til NØJAGTIGT {entryStr} (Break Even), hvis profitten er over {threshold}. 
-   Dette er KRITISK for at overholde mæglerens 'StopLevel' (minimumsafstand).
-2. Hvis profitten er mindre end {threshold}, så bibehold nuværende stopLoss og sæt action til ""none"".
-3. Returner den FULDE JSON-struktur. Brug KUN tal i 'stopLoss'. Skriv ALDRIG tekst som ""entry_price"".
+1. BREAK EVEN: Hvis profitten er over {threshold} og SL ikke er ved entry, så flyt SL til {entryStr}.
+2. TRAILING: Hvis profitten vokser yderligere, flyt SL løbende for at låse profit.
+3. TANKER: Skriv ALTID din korte ræsonnering i feltet 'overallSummary' (f.eks. ""Pris i profit, flytter SL til BE for at fjerne risiko"").
+4. Returner den FULDE JSON.
 
 NUVÆRENDE JSON:
 {currentPlanJson}";
@@ -63,24 +56,21 @@ NUVÆRENDE JSON:
                 var updated = JsonHelper.DeserializeTradePlan(gptResponse);
                 if (updated != null && updated.Setups.Any())
                 {
+                    // Sikrer 5 decimaler på det nye SL
+                    updated.Setups[0].StopLoss = Math.Round(updated.Setups[0].StopLoss, 5);
                     return JsonSerializer.Serialize(updated, new JsonSerializerOptions { WriteIndented = true });
                 }
             }
-
             return currentPlanJson;
         }
 
-        // =========================================================
-        // 2) Validering af nye kandidater
-        // =========================================================
         public static async Task<string> ValidateCandidateAsync(
             ChatClient chatClient,
             ChatSession chatSession,
             string candidateJson,
             string customInstructions = "")
         {
-            if (string.IsNullOrWhiteSpace(candidateJson))
-                return "{\"setups\":[]}";
+            if (string.IsNullOrWhiteSpace(candidateJson)) return "{\"setups\":[]}";
 
             string currentSymbol = "UNKNOWN";
             try
@@ -91,10 +81,9 @@ NUVÆRENDE JSON:
             }
             catch { }
 
-            string jsonExample = "{\"symbol\":\"" + currentSymbol + "\",\"setups\":[{\"id\":\"SETUP_1\",\"direction\":\"short\",\"entryFrom\":0.0,\"entryTo\":0.0,\"stopLoss\":0.0,\"takeProfit1\":0.0,\"status\":\"waiting\",\"action\":\"none\"}]}";
+            string jsonExample = "{\"symbol\":\"" + currentSymbol + "\",\"overallSummary\":\"...\",\"setups\":[{\"id\":\"SETUP_1\",\"direction\":\"short\",\"entryFrom\":0.0,\"entryTo\":0.0,\"stopLoss\":0.0,\"takeProfit1\":0.0,\"status\":\"waiting\",\"action\":\"none\"}]}";
 
-            string systemPrompt = $@"Du er en streng algoritme for {currentSymbol}. 
-Returner KUN JSON i dette format: {jsonExample}";
+            string systemPrompt = $@"Du er en streng algoritme for {currentSymbol}. Returner KUN JSON. Udfyld altid overallSummary med din analyse. Format: {jsonExample}";
 
             var messages = new List<ChatMessage> {
                 ChatMessage.CreateSystemMessage(systemPrompt),
