@@ -38,7 +38,8 @@ namespace OpenAiEATrader
 
             // VI HÆVER TÆRSKLEN FOR AT UNDGÅ STOPLEVEL FEJL
             // Guld: 1.5 point | Valuta: 20 pips (0.00020)
-            string threshold = plan.Symbol.Contains("XAU") ? "1.5 point" : "20 pips (0.00020)";
+            //string threshold = plan.Symbol.Contains("XAU") ? "1.5 point" : "20 pips (0.00020)";
+            string threshold = plan.Symbol.Contains("XAU") ? "0.5 point" : "5 pips (0.00005)";
 
             string prompt = $@"
 DU OVERVÅGER EN AKTIV HANDEL: {activeSetup.Id}
