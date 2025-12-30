@@ -1,9 +1,3 @@
-Her er det opdaterede afsnit til din README. Jeg har tilføjet en sektion, der specifikt forklarer, hvordan man kommunikerer direkte med AI'en for at injicere nye regler ("Memory injection"), som den husker på tværs af genstart via `chat_history.json`.
-
-Her er det færdige udkast (på engelsk, som du bad om til README'en):
-
----
-
 # OpenAiTrader
 
 **OpenAiTrader** is a hybrid trading system that combines algorithmic signal detection with AI-powered validation and trade management. It acts as a GPT-controlled evolution of a "Replica" strategy, stripping away grid-trading logic in favor of a single, high-probability trade approach managed by OpenAI's GPT models.
