@@ -120,6 +120,31 @@ namespace OpenAiEATrader
             Console.WriteLine("\n[EA] Ny kandidat modtaget. Sender til GPT...");
             var newPlan = await TradingEngine.ValidateCandidateAsync(_chatClient, _chatSession, json, _cfg.SystemPrompt ?? "");
 
+            // --- NYT: VIS BEGRUNDELSE I KONSOL ---
+            try
+            {
+                var plan = JsonHelper.DeserializeTradePlan(newPlan);
+                if (plan != null)
+                {
+                    Console.ForegroundColor = ConsoleColor.Cyan;
+                    Console.WriteLine($"[GPT Tanker] {plan.OverallSummary}");
+
+                    if (plan.Setups.Count > 0)
+                    {
+                        Console.ForegroundColor = ConsoleColor.Green;
+                        Console.WriteLine($"[GPT] GODKENDT! Oprettet setup: {plan.Setups[0].Id}");
+                    }
+                    else
+                    {
+                        Console.ForegroundColor = ConsoleColor.Yellow;
+                        Console.WriteLine($"[GPT] AFVIST. Ingen setups oprettet.");
+                    }
+                    Console.ResetColor();
+                }
+            }
+            catch { /* Ignorer visningsfejl */ }
+            // --------------------------------------
+
             lock (_planLock)
             {
                 _currentPlanJson = newPlan;

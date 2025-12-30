@@ -14,7 +14,7 @@ namespace OpenAiEATrader
         private const double MAX_ENTRY_RANGE_REL = 0.005;
 
         // =========================================================
-        // 1) NY METODE: Runtime Justering (Trailing SL / Break Even)
+        // 1) Runtime Justering (Trailing SL / Break Even)
         // =========================================================
         public static async Task<string> UpdatePlanAsync(
             ChatClient chatClient,
@@ -30,7 +30,6 @@ namespace OpenAiEATrader
 
             string news = NewsManager.GetNewsAsText();
 
-            // Prompt der guider GPT til at justere SL
             string prompt = $@"
 NUVÆRENDE PRISOPDATERING:
 Pris: {currentPrice.ToString(CultureInfo.InvariantCulture)}
@@ -46,10 +45,7 @@ Du overvåger nu en AKTIV handel.
 3. Hvis du ændrer Stop Loss, skal du sætte 'action' til ""move_stop"".
 4. Hvis du mener positionen skal lukkes helt pga. prisudvikling/nyheder, sæt 'action' til ""close"".
 
-Returner den fulde TradePlan JSON. Brug kun 'setups' der allerede findes.
-
-NUVÆRENDE PLAN:
-{currentPlanJson}
+Returner den fulde TradePlan JSON i samme format som inputtet.
 ";
 
             string gptResponse = await chatSession.SendAsync(prompt);
@@ -67,7 +63,7 @@ NUVÆRENDE PLAN:
         }
 
         // =========================================================
-        // 2) Eksisterende: Validering af nye kandidater
+        // 2) Validering af nye kandidater (STRICT FORMAT)
         // =========================================================
         public static async Task<string> ValidateCandidateAsync(
             ChatClient chatClient,
@@ -76,10 +72,41 @@ NUVÆRENDE PLAN:
             string customInstructions = "")
         {
             if (string.IsNullOrWhiteSpace(candidateJson))
-                return EmptyPlanJson("empty_candidate");
+                return EmptyPlanJson("Tom kandidat modtaget");
 
-            string systemPrompt = $@"Du er en professionel trading-assistent. 
-Analyser kandidaten og returner en TradePlan JSON. 
+            // Vi giver GPT et konkret eksempel som den SKAL kopiere strukturen fra
+            string jsonExample = @"{
+  ""symbol"": ""XAUUSD"",
+  ""overallSummary"": ""Kort begrundelse her..."",
+  ""setups"": [
+    {
+      ""id"": ""SETUP_SELL_1"",
+      ""direction"": ""short"",
+      ""entryFrom"": 2000.50,
+      ""entryTo"": 2000.00,
+      ""stopLoss"": 2005.00,
+      ""takeProfit1"": 1990.00,
+      ""takeProfit2"": 0.0,
+      ""status"": ""waiting"",
+      ""action"": ""none""
+    }
+  ]
+}";
+
+            string systemPrompt = $@"Du er en streng trading-algoritme (MT5 Backend).
+
+DIN OPGAVE:
+Analyser den indsendte markedskandidat.
+1. Hvis den er dårlig (mod trend, nyheder, dårlig RR): Returner JSON med en tom 'setups' liste [].
+2. Hvis den er god: Returner JSON med ét setup i 'setups' listen.
+
+VIGTIGT OM FORMAT:
+Du må IKKE pakke JSON ind i 'TradePlan' eller markdown.
+Du SKAL bruge nøjagtigt nedenstående struktur:
+
+EKSEMPEL PÅ OUTPUT:
+{jsonExample}
+
 Instrukser: {customInstructions}";
 
             var messages = new List<ChatMessage>
@@ -90,6 +117,9 @@ Instrukser: {customInstructions}";
 
             ChatCompletion completion = await chatClient.CompleteChatAsync(messages);
             string response = completion.Content[0].Text;
+
+            // Debug: Vis hvad GPT faktisk svarede, hvis det går galt
+            // Console.WriteLine($"RAW GPT: {response}");
 
             return JsonHelper.NormalizeJson(response);
         }
