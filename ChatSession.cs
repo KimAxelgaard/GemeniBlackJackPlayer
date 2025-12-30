@@ -2,6 +2,9 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Linq;
+using System.Collections.Generic;
+using System.Threading.Tasks;
+using System.IO;
 
 public class ChatSession
 {
@@ -9,15 +12,16 @@ public class ChatSession
     private readonly string _historyPath;
     private readonly List<(string Role, string Content)> _history = new();
 
+    // NYT: Max antal beskeder vi vil gemme (for at undgå Context Length Exceeded)
+    private const int MAX_HISTORY_ITEMS = 20;
+
     public ChatSession(ChatClient client, string historyPath, string? systemPrompt = null)
     {
         _client = client;
         _historyPath = historyPath;
 
-        // Indlæs historik fra fil (hvis den findes)
         LoadHistory();
 
-        // Hvis der ingen historik er endnu, kan vi tilføje en system-prompt
         if (_history.Count == 0 && !string.IsNullOrWhiteSpace(systemPrompt))
         {
             _history.Add(("system", systemPrompt));
@@ -25,81 +29,49 @@ public class ChatSession
         }
     }
 
-    /// <summary>
-    /// Sender et nyt user-input til modellen, opdaterer historik og returnerer svaret.
-    /// </summary>
     public async Task<string> SendAsync(string userInput)
     {
-        // Tilføj brugers besked til intern historik
         _history.Add(("user", userInput));
 
-        // Konverter intern historik til ChatMessage-objekter
+        // RENSNING: Hvis historikken er for lang, fjerner vi de ældste (men beholder system prompten i bunden)
+        if (_history.Count > MAX_HISTORY_ITEMS)
+        {
+            var systemPrompt = _history.FirstOrDefault(h => h.Role == "system");
+            // Vi tager de nyeste beskeder
+            var recent = _history.Skip(_history.Count - MAX_HISTORY_ITEMS).ToList();
+
+            _history.Clear();
+            // Genindsæt system prompt hvis den findes
+            if (systemPrompt.Content != null) _history.Add(systemPrompt);
+            _history.AddRange(recent.Where(r => r.Role != "system"));
+        }
+
         var messages = new List<ChatMessage>();
         foreach (var (role, content) in _history)
         {
             messages.Add(CreateChatMessage(role, content));
         }
 
-        // API-kald
         ChatCompletion completion = await _client.CompleteChatAsync(messages);
+        string responseText = completion.Content[0].Text;
 
-        // Saml alt tekst-indhold fra svaret
-        string answer = string.Concat(
-            completion.Content.Select(part => part.Text)
-        );
-
-        // Gem assistant-svaret i historikken
-        _history.Add(("assistant", answer));
+        _history.Add(("assistant", responseText));
         SaveHistory();
 
-        return answer;
+        return responseText;
     }
 
     private ChatMessage CreateChatMessage(string role, string content)
     {
-        // Map vores egne "role"-strings til de rigtige SDK-typer
-        return role switch
+        return role.ToLower() switch
         {
-            "system" => new SystemChatMessage(content),
-            "assistant" => new AssistantChatMessage(content),
-            _ => new UserChatMessage(content)   // default = user
+            "system" => ChatMessage.CreateSystemMessage(content),
+            "assistant" => ChatMessage.CreateAssistantMessage(content),
+            _ => ChatMessage.CreateUserMessage(content),
         };
     }
 
-    /// <summary>
-    /// Henter en streng med persistente instruktioner (system prompt + bruger-beskeder), 
-    /// som kan injiceres i andre prompts.
-    /// </summary>
-    public string GetPersistentInstructions()
-    {
-        var instructions = new System.Text.StringBuilder();
-
-        // Tilføj alle brugerbeskeder ("user" role), da de er dine instruktioner
-        var userMessages = _history.Where(h => h.Role == "user");
-
-        if (!userMessages.Any())
-        {
-            return string.Empty;
-        }
-
-        instructions.AppendLine("Brugerdefinerede instruktioner til Trade Plan fra /assistant:");
-        instructions.AppendLine("--------------------------------------------------");
-
-        // Vi inkluderer IKKE system-prompten her, da den normalt er generel.
-        // Kun bruger-instrukser bruges som Trade Plan påvirkning.
-        foreach (var (_, content) in userMessages)
-        {
-            instructions.AppendLine($"Brugerinstruks: {content}");
-        }
-
-        instructions.AppendLine("--------------------------------------------------");
-
-        return instructions.ToString();
-    }
-
-    #region Persistence (Load/Save)
-
-    private class HistoryItem
+    public class HistoryItem
     {
         public string Role { get; set; } = "";
         public string Content { get; set; } = "";
@@ -107,8 +79,7 @@ public class ChatSession
 
     private void LoadHistory()
     {
-        if (!File.Exists(_historyPath))
-            return;
+        if (!File.Exists(_historyPath)) return;
 
         try
         {
@@ -119,17 +90,13 @@ public class ChatSession
             _history.Clear();
             foreach (var item in items)
             {
-                if (!string.IsNullOrWhiteSpace(item.Role) &&
-                    !string.IsNullOrWhiteSpace(item.Content))
+                if (!string.IsNullOrWhiteSpace(item.Role) && !string.IsNullOrWhiteSpace(item.Content))
                 {
                     _history.Add((item.Role, item.Content));
                 }
             }
         }
-        catch
-        {
-            // Hvis filen er korrupt, ignorerer vi bare og starter frisk
-        }
+        catch { }
     }
 
     private void SaveHistory()
@@ -142,18 +109,9 @@ public class ChatSession
                 Content = h.Content
             }).ToList();
 
-            string json = JsonSerializer.Serialize(items, new JsonSerializerOptions
-            {
-                WriteIndented = true
-            });
-
+            string json = JsonSerializer.Serialize(items, new JsonSerializerOptions { WriteIndented = true });
             File.WriteAllText(_historyPath, json);
         }
-        catch
-        {
-            // Hvis vi ikke kan gemme, lader vi bare være – chatten kører stadig
-        }
+        catch { }
     }
-
-    #endregion
 }
