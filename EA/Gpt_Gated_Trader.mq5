@@ -862,27 +862,56 @@ void TrySendCandidateAndRefreshPlan(const string direction, const string reason)
 //+------------------------------------------------------------------+
 //| Timer: poll tradeplan (for management)                           |
 //+------------------------------------------------------------------+
+//+------------------------------------------------------------------+
+//| Timer: poll tradeplan (for management)                           |
+//+------------------------------------------------------------------+
 void OnTimer()
 {
    SendCalendarUpdate();
 
    datetime now = TimeCurrent();
 
-   // 1) Poll tradeplan at RefreshSeconds interval (not every second)
+   // 1) SIKKERHEDS-CHECK: Hvis vi har en plan der siger 'active', 
+   // men positionen er væk i MT5, så send feedback med det samme!
+   if(g_lastPlanJson != "")
+   {
+      JSONParser parser;
+      JSONValue *root = parser.Parse(g_lastPlanJson);
+      if(root != NULL && root.IsObject())
+      {
+         JSONValue *setups = root.Get("setups");
+         if(setups != NULL && setups.IsArray() && setups.ArraySize() > 0)
+         {
+            JSONValue *setup = setups.ArrayGet(0);
+            string setupId="", status="";
+            setup.GetString("id", setupId);
+            setup.GetString("status", status);
+
+            if(status == "active" && !SelectPositionByComment(setupId))
+            {
+               Print("🚨 Position for ", setupId, " er forsvundet. Sender 'closed' feedback.");
+               SendTradeFeedback(setupId, "closed", SymbolInfoDouble(_Symbol, SYMBOL_BID));
+               g_lastPlanJson = ""; // Nulstil lokalt så vi ikke spammer
+            }
+         }
+         delete root;
+      }
+   }
+
+   // 2) Poll tradeplan (Eksisterende logik)
    if(g_lastPlanPoll == 0 || (now - g_lastPlanPoll) >= RefreshSeconds)
    {
       g_lastPlanPoll = now;
-
       string plan = HttpGet("tradeplan", 5000);
       if(plan != "" && plan != g_lastPlanJson)
       {
          g_lastPlanJson = plan;
          g_lastPlanFetch = now;
-         Print("🔄 Updated TradePlan received (timer).");
+         Print("🔄 Updated TradePlan received.");
       }
    }
 
-   // 2) Push price ONLY while trade is active, at PricePushSeconds interval
+   // 3) Push price (Eksisterende logik)
    if(SendPriceWhileInTrade && HasActiveTrade())
    {
       if(g_lastPricePush == 0 || (now - g_lastPricePush) >= PricePushSeconds)
@@ -894,32 +923,32 @@ void OnTimer()
 }
 
 //+------------------------------------------------------------------+
-//| Trade transaction: send "closed" feedback                         |
+//| Trade transaction: Denne SKAL være en top-level funktion         |
 //+------------------------------------------------------------------+
 void OnTradeTransaction(const MqlTradeTransaction& trans,
                         const MqlTradeRequest& request,
                         const MqlTradeResult& result)
 {
+   // Vi lytter kun på deals (faktiske handler)
    if(trans.type != TRADE_TRANSACTION_DEAL_ADD) return;
 
-   ulong dealTicket = trans.deal;
-   if(!HistoryDealSelect(dealTicket)) return;
-
-   if(HistoryDealGetInteger(dealTicket, DEAL_ENTRY) != DEAL_ENTRY_OUT)
-      return;
-
-   string setupId = HistoryDealGetString(dealTicket, DEAL_COMMENT);
-
-   // Only notify if it's one of our setups (common convention)
-   // If your C# uses another prefix, change this.
-   if(StringFind(setupId, "SETUP_") < 0)
-      return;
-
-   double closePrice = HistoryDealGetDouble(dealTicket, DEAL_PRICE);
-   PrintFormat("🚨 TRADE CLOSED: %s @ %.5f", setupId, closePrice);
-
-   SendTradeFeedback(setupId, "closed", closePrice);
+   // Vi tjekker om det er en "OUT" deal (altså en lukning)
+   if(HistoryDealSelect(trans.deal))
+   {
+      long entry = HistoryDealGetInteger(trans.deal, DEAL_ENTRY);
+      if(entry == DEAL_ENTRY_OUT || entry == DEAL_ENTRY_OUT_BY)
+      {
+         string setupId = HistoryDealGetString(trans.deal, DEAL_COMMENT);
+         if(StringFind(setupId, "SETUP_") >= 0)
+         {
+            double closePrice = HistoryDealGetDouble(trans.deal, DEAL_PRICE);
+            Print("🚨 Handel lukket bekræftet: ", setupId);
+            SendTradeFeedback(setupId, "closed", closePrice);
+         }
+      }
+   }
 }
+
 
 //+------------------------------------------------------------------+
 //| Init / Deinit / Tick                                             |
@@ -1084,5 +1113,3 @@ void OnTick()
       return;
    }
 }
-
-

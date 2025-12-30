@@ -196,18 +196,28 @@ namespace OpenAiEATrader
                 var plan = JsonHelper.DeserializeTradePlan(_currentPlanJson);
                 if (plan != null)
                 {
-                    var setup = plan.Setups.FirstOrDefault(s => s.Id == fb.setupId);
-                    if (setup != null)
+                    if (fb.status.Equals("closed", StringComparison.OrdinalIgnoreCase))
                     {
-                        // Opdater status (f.eks. fra "waiting" -> "active" eller "active" -> "closed")
-                        setup.Status = fb.status;
+                        // AGGRESSIV RETTELSE:
+                        // Vi fjerner ALLE setups der enten matcher ID'et ELLER allerede er markeret som closed.
+                        // Dette sikrer at listen bliver 100% tom: []
+                        plan.Setups.RemoveAll(s =>
+                            s.Id.Equals(fb.setupId, StringComparison.OrdinalIgnoreCase) ||
+                            s.Status.Equals("closed", StringComparison.OrdinalIgnoreCase)
+                        );
 
-                        // Gem den opdaterede plan så TradingEngine kan se at handlen er i gang
-                        _currentPlanJson = JsonSerializer.Serialize(plan, new JsonSerializerOptions { WriteIndented = true });
-                        File.WriteAllText(TradePlanFile, _currentPlanJson);
-
-                        Console.WriteLine($"[System] TradePlan opdateret: {fb.setupId} -> {fb.status}");
+                        Console.WriteLine($"[System] TradePlan ryddet op. Alle lukkede setups fjernet.");
                     }
+                    else
+                    {
+                        // Opdater status (f.eks. til "active") hvis den ikke er lukket
+                        var setup = plan.Setups.FirstOrDefault(s => s.Id.Equals(fb.setupId, StringComparison.OrdinalIgnoreCase));
+                        if (setup != null) setup.Status = fb.status;
+                    }
+
+                    // Gem den opdaterede (og potentielt tomme) plan
+                    _currentPlanJson = JsonSerializer.Serialize(plan, new JsonSerializerOptions { WriteIndented = true });
+                    File.WriteAllText(TradePlanFile, _currentPlanJson);
                 }
             }
             return Task.CompletedTask;

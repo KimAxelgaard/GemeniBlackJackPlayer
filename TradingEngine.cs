@@ -25,41 +25,34 @@ namespace OpenAiEATrader
         {
             var plan = JsonHelper.DeserializeTradePlan(currentPlanJson);
 
-            // Sikkerhed: Hvis ingen plan eller ingen aktive handler, returner uændret
             if (plan == null || !plan.Setups.Any(s => s.IsActive))
                 return currentPlanJson;
 
             var activeSetup = plan.Setups.First(s => s.IsActive);
             string news = NewsManager.GetNewsAsText();
 
-            // Vi runder entry-prisen til 5 decimaler for at sikre kompatibilitet med MT5 (især på Forex)
+            // SIKKERHED: Vi afrunder priser til 5 decimaler for at undgå 'Invalid Stops'
             double safeEntry = Math.Round(activeSetup.EntryFrom, 5);
             string entryStr = safeEntry.ToString(CultureInfo.InvariantCulture);
+            string currentPriceStr = Math.Round(currentPrice, 5).ToString(CultureInfo.InvariantCulture);
 
-            // Vi skærer det ud i pap for GPT her for at undgå tekst-svar som "entry_price"
+            // VI HÆVER TÆRSKLEN FOR AT UNDGÅ STOPLEVEL FEJL
+            // Guld: 1.5 point | Valuta: 20 pips (0.00020)
+            string threshold = plan.Symbol.Contains("XAU") ? "1.5 point" : "20 pips (0.00020)";
+
             string prompt = $@"
 DU OVERVÅGER EN AKTIV HANDEL: {activeSetup.Id}
-Symbol: {plan.Symbol}
-Retning: {activeSetup.Direction}
-Entry Pris: {entryStr}
-Nuværende Pris: {currentPrice.ToString(CultureInfo.InvariantCulture)}
-Tid (DK): {dkTime:yyyy-MM-dd HH:mm:ss}
+Symbol: {plan.Symbol} | Retning: {activeSetup.Direction}
+Entry: {entryStr} | Nuværende Pris: {currentPriceStr}
 
-NYHEDER:
-{news}
+OPGAVE:
+1. Flyt KUN stopLoss til NØJAGTIGT {entryStr} (Break Even), hvis profitten er over {threshold}. 
+   Dette er KRITISK for at overholde mæglerens 'StopLevel' (minimumsafstand).
+2. Hvis profitten er mindre end {threshold}, så bibehold nuværende stopLoss og sæt action til ""none"".
+3. Returner den FULDE JSON-struktur. Brug KUN tal i 'stopLoss'. Skriv ALDRIG tekst som ""entry_price"".
 
-DIN OPGAVE:
-1. Hvis prisen er i profit med 0.50 point eller mere (for guld) / passende pips for valuta:
-   Sæt 'stopLoss' til NØJAGTIGT {entryStr} (Break Even).
-   Sæt 'action' til ""move_stop"".
-2. Hvis prisen bevæger sig yderligere i profit, trail 'stopLoss' med passende afstand.
-3. VIGTIGT: Brug KUN tal i 'stopLoss'. Skriv ALDRIG tekst som ""entry_price"".
-4. Returner den FULDE JSON-struktur med alle setups, præcis som modtaget men med dine rettelser.
-
-NUVÆRENDE JSON (Ret i denne og returner den):
-{currentPlanJson}
-
-Ekstra instrukser: {customInstructions}";
+NUVÆRENDE JSON:
+{currentPlanJson}";
 
             string gptResponse = await chatSession.SendAsync(prompt);
             gptResponse = JsonHelper.NormalizeJson(gptResponse);
@@ -67,7 +60,6 @@ Ekstra instrukser: {customInstructions}";
             if (JsonHelper.IsValidJson(gptResponse))
             {
                 var updated = JsonHelper.DeserializeTradePlan(gptResponse);
-                // Vi gemmer kun hvis den returnerede en gyldig liste med setups for at undgå at slette aktive handler
                 if (updated != null && updated.Setups.Any())
                 {
                     return JsonSerializer.Serialize(updated, new JsonSerializerOptions { WriteIndented = true });
@@ -78,7 +70,7 @@ Ekstra instrukser: {customInstructions}";
         }
 
         // =========================================================
-        // 2) Validering af nye kandidater (Indgang)
+        // 2) Validering af nye kandidater
         // =========================================================
         public static async Task<string> ValidateCandidateAsync(
             ChatClient chatClient,
@@ -87,68 +79,29 @@ Ekstra instrukser: {customInstructions}";
             string customInstructions = "")
         {
             if (string.IsNullOrWhiteSpace(candidateJson))
-                return EmptyPlanJson("Tom kandidat modtaget");
+                return "{\"setups\":[]}";
 
-            // UDTRÆK SYMBOL DYNAMISK FRA KANDIDATEN
             string currentSymbol = "UNKNOWN";
             try
             {
                 using var doc = JsonDocument.Parse(candidateJson);
-                // EA'en sender typisk { "symbol": "..." } eller { "TradePlan": { "symbol": "..." } }
                 if (doc.RootElement.TryGetProperty("symbol", out var sym))
                     currentSymbol = sym.GetString() ?? "UNKNOWN";
-                else if (doc.RootElement.TryGetProperty("TradePlan", out var tp) && tp.TryGetProperty("symbol", out var sym2))
-                    currentSymbol = sym2.GetString() ?? "UNKNOWN";
             }
             catch { }
 
-            // Vi bygger eksemplet med det korrekte symbol så GPT ved hvad den analyserer
-            string jsonExample = @"{
-  ""symbol"": """ + currentSymbol + @""",
-  ""overallSummary"": ""Kort begrundelse her..."",
-  ""setups"": [
-    {
-      ""id"": ""SETUP_SELL_1"",
-      ""direction"": ""short"",
-      ""entryFrom"": 0.0,
-      ""entryTo"": 0.0,
-      ""stopLoss"": 0.0,
-      ""takeProfit1"": 0.0,
-      ""status"": ""waiting"",
-      ""action"": ""none""
-    }
-  ]
-}";
+            string jsonExample = "{\"symbol\":\"" + currentSymbol + "\",\"setups\":[{\"id\":\"SETUP_1\",\"direction\":\"short\",\"entryFrom\":0.0,\"entryTo\":0.0,\"stopLoss\":0.0,\"takeProfit1\":0.0,\"status\":\"waiting\",\"action\":\"none\"}]}";
 
-            string systemPrompt = $@"Du er en streng trading-algoritme (MT5 Backend) for {currentSymbol}.
+            string systemPrompt = $@"Du er en streng algoritme for {currentSymbol}. 
+Returner KUN JSON i dette format: {jsonExample}";
 
-DIN OPGAVE:
-Analyser den indsendte markedskandidat.
-1. Hvis den er dårlig: Returner JSON med en tom 'setups' liste [].
-2. Hvis den er god: Returner JSON med ét setup i 'setups' listen.
-
-VIGTIGT OM FORMAT:
-Du må IKKE pakke JSON ind i markdown (som ```json).
-Du SKAL bruge nøjagtigt nedenstående struktur og returnere symbolet '{currentSymbol}':
-
-EKSEMPEL PÅ OUTPUT:
-{jsonExample}
-
-Instrukser: {customInstructions}";
-
-            var messages = new List<ChatMessage>
-            {
+            var messages = new List<ChatMessage> {
                 ChatMessage.CreateSystemMessage(systemPrompt),
                 ChatMessage.CreateUserMessage(candidateJson)
             };
 
             ChatCompletion completion = await chatClient.CompleteChatAsync(messages);
-            string response = completion.Content[0].Text;
-
-            return JsonHelper.NormalizeJson(response);
+            return JsonHelper.NormalizeJson(completion.Content[0].Text);
         }
-
-        private static string EmptyPlanJson(string reason)
-            => "{\"setups\":[], \"overallSummary\":\"" + reason + "\"}";
     }
 }
