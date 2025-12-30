@@ -118,39 +118,62 @@ namespace OpenAiEATrader
         private static async Task<string> OnCandidateReceived(string json)
         {
             Console.WriteLine("\n[EA] Ny kandidat modtaget. Sender til GPT...");
-            var newPlan = await TradingEngine.ValidateCandidateAsync(_chatClient, _chatSession, json, _cfg.SystemPrompt ?? "");
-
-            // --- NYT: VIS BEGRUNDELSE I KONSOL ---
-            try
-            {
-                var plan = JsonHelper.DeserializeTradePlan(newPlan);
-                if (plan != null)
-                {
-                    Console.ForegroundColor = ConsoleColor.Cyan;
-                    Console.WriteLine($"[GPT Tanker] {plan.OverallSummary}");
-
-                    if (plan.Setups.Count > 0)
-                    {
-                        Console.ForegroundColor = ConsoleColor.Green;
-                        Console.WriteLine($"[GPT] GODKENDT! Oprettet setup: {plan.Setups[0].Id}");
-                    }
-                    else
-                    {
-                        Console.ForegroundColor = ConsoleColor.Yellow;
-                        Console.WriteLine($"[GPT] AFVIST. Ingen setups oprettet.");
-                    }
-                    Console.ResetColor();
-                }
-            }
-            catch { /* Ignorer visningsfejl */ }
-            // --------------------------------------
+            var newPlanJson = await TradingEngine.ValidateCandidateAsync(_chatClient, _chatSession, json, _cfg.SystemPrompt ?? "");
 
             lock (_planLock)
             {
-                _currentPlanJson = newPlan;
+                // 1. Analyser den NYE plan (fra GPT)
+                var newPlan = JsonHelper.DeserializeTradePlan(newPlanJson);
+                bool newHasSetup = newPlan != null && newPlan.Setups.Count > 0;
+
+                // 2. Analyser den NUVÆRENDE plan (i filen)
+                var currentPlan = JsonHelper.DeserializeTradePlan(_currentPlanJson);
+                bool currentIsWaiting = currentPlan != null &&
+                                        currentPlan.Setups.Any(s => s.Status.Equals("waiting", StringComparison.OrdinalIgnoreCase));
+
+                // 3. BESKYTTELSES-LOGIK:
+                // Hvis vi allerede har en handel, der venter på at blive samlet op af EA ("waiting"),
+                // og GPT bare har sendt en afvisning (tom liste) nu...
+                // SÅ BEHOLD DEN GAMLE PLAN! Ellers sletter vi signalet før EA ser det.
+                if (currentIsWaiting && !newHasSetup)
+                {
+                    Console.ForegroundColor = ConsoleColor.Yellow;
+                    Console.WriteLine($"[System] IGNORERER NY AFVISNING. Beholder eksisterende 'waiting' setup: {currentPlan?.Setups[0].Id}");
+                    Console.ResetColor();
+
+                    // Returner den gamle plan til EA'en (hvis den venter på svar på POST requesten)
+                    // Men vigtigst: Vi rører ikke filen tradeplan.json!
+                    return _currentPlanJson;
+                }
+
+                // Ellers: Vis hvad GPT tænkte
+                try
+                {
+                    if (newPlan != null)
+                    {
+                        Console.ForegroundColor = ConsoleColor.Cyan;
+                        Console.WriteLine($"[GPT Tanker] {newPlan.OverallSummary}");
+
+                        if (newHasSetup)
+                        {
+                            Console.ForegroundColor = ConsoleColor.Green;
+                            Console.WriteLine($"[GPT] GODKENDT! Oprettet setup: {newPlan.Setups[0].Id}");
+                        }
+                        else
+                        {
+                            Console.ForegroundColor = ConsoleColor.Yellow;
+                            Console.WriteLine($"[GPT] AFVIST. Ingen setups oprettet.");
+                        }
+                        Console.ResetColor();
+                    }
+                }
+                catch { }
+
+                // Gem den nye plan
+                _currentPlanJson = newPlanJson;
                 File.WriteAllText(TradePlanFile, _currentPlanJson);
             }
-            return newPlan;
+            return newPlanJson;
         }
 
         private static Task OnTradeFeedback(TradeFeedback fb)
