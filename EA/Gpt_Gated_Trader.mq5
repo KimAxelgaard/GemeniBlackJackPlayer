@@ -90,6 +90,12 @@ input bool SendCalendarHourly = false;    // optional: POST /calendar once per h
 //-------------------------
 CTrade trade;
 
+// Indikator handles
+int hStoch = INVALID_HANDLE; 
+
+// Buffere
+double stochArr[];
+
 datetime g_lastPricePush = 0;
 datetime g_lastPlanPoll  = 0;
 
@@ -143,6 +149,7 @@ bool SendPriceUpdateToServer()
    // POST /  => in our HttpPostJson, use empty path
    return HttpPostJson("", j, 5000);
 }
+
 
 //+------------------------------------------------------------------+
 //| Utility: ensure root URL ends with "/"                            |
@@ -415,120 +422,44 @@ string BuildCandidateJson(const string direction, const string trigger_reason)
    datetime utc_now = TimeGMT();
    string timeStr = TimeToString(utc_now, TIME_DATE|TIME_SECONDS);
 
-   // M1 indicators (we use last closed bar = index 1)
-   double rsiPrev = rsiArr[1];
-   double momPrev = momArr[1];
+   // Hent de seneste lukkede værdier (index 1)
+   double rsiPrev   = rsiArr[1];
+   double stochPrev = stochArr[1]; 
+   double momPrev   = momArr[1];
    double macdMainPrev = macdMain[1];
    double macdSigPrev  = macdSignalArr[1];
    double macdHistPrev = macdMainPrev - macdSigPrev;
 
-   double sarPrev = sarArr[0];
+   double sarPrev   = sarArr[0];
    double closePrev = iClose(_Symbol, PERIOD_M1, 1);
-
    string psarState = (sarPrev < closePrev ? "bull" : "bear");
+   double atrM1     = atrArr[1];
 
-   double atrM1 = atrArr[1];
-
-   // Context TF1
+   // Hent context fra højere tidsrammer
    double c1Close, c1EmaF, c1EmaS, c1Rsi, c1Atr;
    bool c1PriceAbove, c1EmaAlign;
-
-   // Context TF2
-   double c2Close, c2EmaF, c2EmaS, c2Rsi, c2Atr;
-   bool c2PriceAbove, c2EmaAlign;
-
    bool ok1 = GetContextTF(ContextTF1, hEMA1_fast, hEMA1_slow, hRSI1, hATR1_ctx,
                            c1Close, c1EmaF, c1EmaS, c1Rsi, c1Atr, c1PriceAbove, c1EmaAlign);
-   bool ok2 = GetContextTF(ContextTF2, hEMA2_fast, hEMA2_slow, hRSI2, hATR2_ctx,
-                           c2Close, c2EmaF, c2EmaS, c2Rsi, c2Atr, c2PriceAbove, c2EmaAlign);
 
-   // Levels
-   double prevHigh = GetD1High(1);
-   double prevLow  = GetD1Low(1);
-   double dayHigh  = GetD1High(0);
-   double dayLow   = GetD1Low(0);
-
-   double roundLvl = NearestRoundLevel((bid+ask)*0.5);
-   double distRound = (atrM1 > 0.0 ? MathAbs(((bid+ask)*0.5) - roundLvl)/atrM1 : 0.0);
-
-   double swingH, swingL;
-   GetSwingHL(ContextTF1, 20, swingH, swingL);
-
-   // Risk-ish info (lightweight)
-   double equity = AccountInfoDouble(ACCOUNT_EQUITY);
-
-   bool tradeAllowed = TradingAllowedNow();
-   bool newsBlocking = IsHighImpactNewsSoon();
-
-   // NOTE: escape quotes in trigger_reason if needed (we keep it simple)
-   string jr = trigger_reason;
-   StringReplace(jr, "\"", "'");
-
-   // Build JSON (compact, predictable)
+   // Byg den komplette JSON-streng
    string j = "{";
    j += "\"symbol\":\"" + _Symbol + "\",";
-   j += "\"time_utc\":\"" + timeStr + "\",";
    j += "\"direction\":\"" + direction + "\",";
-   j += "\"trigger_reason\":\"" + jr + "\",";
+   
+   // ⭐ Her sendes de rå tal som GPT skal bruge til filteret
+   j += "\"rsi\":" + DoubleToString(rsiPrev, 2) + ",";
+   j += "\"stochastic\":" + DoubleToString(stochPrev, 2) + ",";
+   
+   j += "\"trigger_reason\":\"" + trigger_reason + "\",";
    j += "\"bid\":" + DoubleToString(bid, _Digits) + ",";
    j += "\"ask\":" + DoubleToString(ask, _Digits) + ",";
    j += "\"spread_points\":" + IntegerToString((int)spreadPts) + ",";
-   j += "\"equity\":" + DoubleToString(equity, 2) + ",";
-   j += "\"filters\":{";
-   j += "\"trading_allowed_now\":" + string(tradeAllowed ? "true":"false") + ",";
-   j += "\"news_blocking_now\":" + string(newsBlocking ? "true":"false");
-   j += "},";
-
    j += "\"m1\":{";
    j += "\"close_prev\":" + DoubleToString(closePrev, _Digits) + ",";
-   j += "\"rsi_prev\":" + DoubleToString(rsiPrev, 2) + ",";
-   j += "\"momentum_prev\":" + DoubleToString(momPrev, 2) + ",";
-   j += "\"macd_main_prev\":" + DoubleToString(macdMainPrev, 6) + ",";
-   j += "\"macd_signal_prev\":" + DoubleToString(macdSigPrev, 6) + ",";
-   j += "\"macd_hist_prev\":" + DoubleToString(macdHistPrev, 6) + ",";
-   j += "\"psar_value\":" + DoubleToString(sarPrev, _Digits) + ",";
    j += "\"psar_state\":\"" + psarState + "\",";
+   j += "\"macd_hist_prev\":" + DoubleToString(macdHistPrev, 6) + ",";
    j += "\"atr14\":" + DoubleToString(atrM1, _Digits);
-   j += "},";
-
-   j += "\"context\":{";
-   j += "\"tf1\":\"" + EnumToString(ContextTF1) + "\",";
-   j += "\"tf2\":\"" + EnumToString(ContextTF2) + "\",";
-
-   j += "\"tf1_state\":{";
-   j += "\"ok\":" + string(ok1 ? "true":"false") + ",";
-   j += "\"close_prev\":" + DoubleToString(c1Close, _Digits) + ",";
-   j += "\"ema_fast\":" + DoubleToString(c1EmaF, _Digits) + ",";
-   j += "\"ema_slow\":" + DoubleToString(c1EmaS, _Digits) + ",";
-   j += "\"rsi\":" + DoubleToString(c1Rsi, 2) + ",";
-   j += "\"atr14\":" + DoubleToString(c1Atr, _Digits) + ",";
-   j += "\"price_above_ema_slow\":" + string(c1PriceAbove ? "true":"false") + ",";
-   j += "\"ema_fast_above_ema_slow\":" + string(c1EmaAlign ? "true":"false") + ",";
-   j += "\"swing_high\":" + DoubleToString(swingH, _Digits) + ",";
-   j += "\"swing_low\":" + DoubleToString(swingL, _Digits);
-   j += "},";
-
-   j += "\"tf2_state\":{";
-   j += "\"ok\":" + string(ok2 ? "true":"false") + ",";
-   j += "\"close_prev\":" + DoubleToString(c2Close, _Digits) + ",";
-   j += "\"ema_fast\":" + DoubleToString(c2EmaF, _Digits) + ",";
-   j += "\"ema_slow\":" + DoubleToString(c2EmaS, _Digits) + ",";
-   j += "\"rsi\":" + DoubleToString(c2Rsi, 2) + ",";
-   j += "\"atr14\":" + DoubleToString(c2Atr, _Digits) + ",";
-   j += "\"price_above_ema_slow\":" + string(c2PriceAbove ? "true":"false") + ",";
-   j += "\"ema_fast_above_ema_slow\":" + string(c2EmaAlign ? "true":"false");
    j += "}";
-   j += "},";
-
-   j += "\"levels\":{";
-   j += "\"prev_day_high\":" + DoubleToString(prevHigh, _Digits) + ",";
-   j += "\"prev_day_low\":"  + DoubleToString(prevLow,  _Digits) + ",";
-   j += "\"day_high\":"      + DoubleToString(dayHigh,  _Digits) + ",";
-   j += "\"day_low\":"       + DoubleToString(dayLow,   _Digits) + ",";
-   j += "\"round_level\":"   + DoubleToString(roundLvl, 2) + ",";
-   j += "\"dist_to_round_atr\":" + DoubleToString(distRound, 3);
-   j += "}";
-
    j += "}";
 
    return j;
@@ -798,15 +729,18 @@ void SendCalendarUpdate()
 //+------------------------------------------------------------------+
 bool UpdateM1Indicators()
 {
-   // CHANGED: removed ArraySetAsSeries calls here (now done once in OnInit)
-
+   // Kopier data for alle indikatorer til deres respektive buffere
    if(CopyBuffer(hMACD, 0, 0, 2, macdMain) < 2) return false;
    if(CopyBuffer(hMACD, 1, 0, 2, macdSignalArr) < 2) return false;
 
    if(CopyBuffer(hRSI, 0, 0, 2, rsiArr) < 2) return false;
-   if(CopyBuffer(hMOM, 0, 0, 2, momArr) < 2) return false;
+   
+   // ⭐ Henter Stochastic data (K-linjen)
+   if(CopyBuffer(hStoch, 0, 0, 2, stochArr) < 2) return false; 
 
-   // SAR: we copy from bar 1 only (last closed)
+   if(CopyBuffer(hMOM, 0, 0, 2, momArr) < 2) return false;
+   
+   // SAR: vi bruger bar 1 (seneste lukkede bar)
    if(CopyBuffer(hSAR, 0, 1, 1, sarArr) < 1) return false;
 
    if(CopyBuffer(hATR1, 0, 0, 2, atrArr) < 2) return false;
@@ -1017,6 +951,10 @@ int OnInit()
 
    Print("✅ GPT_Gated_Trader started. RootURL=", g_rootUrl);
 
+   hStoch = iStochastic(_Symbol, PERIOD_M1, 5, 3, 3, MODE_SMA, STO_LOWHIGH);
+   ArrayResize(stochArr, 2); 
+   ArraySetAsSeries(stochArr, true);
+   
    // Optional: initial calendar push
    SendCalendarUpdate();
 

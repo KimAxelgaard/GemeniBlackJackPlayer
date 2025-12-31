@@ -115,6 +115,14 @@ namespace OpenAiEATrader
         private static async Task<string> OnCandidateReceived(string json)
         {
             Console.WriteLine("\n[EA] Ny kandidat modtaget...");
+            using (var doc = JsonDocument.Parse(json))
+            {
+                if (doc.RootElement.TryGetProperty("rsi", out var r))
+                    Console.WriteLine($"[Data] Modtaget RSI: {r.GetDouble()}");
+                if (doc.RootElement.TryGetProperty("stochastic", out var s))
+                    Console.WriteLine($"[Data] Modtaget Stoch: {s.GetDouble()}");
+            }
+
             var newPlanJson = await TradingEngine.ValidateCandidateAsync(_chatClient, _chatSession, json);
 
             lock (_planLock)
