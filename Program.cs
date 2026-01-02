@@ -133,10 +133,17 @@ namespace OpenAiEATrader
                     Console.ForegroundColor = ConsoleColor.Cyan;
                     Console.WriteLine($"[GPT Tanker] {newPlan.OverallSummary}");
                     Console.ResetColor();
+                    if (newPlan?.Setups?.Any() == true)
+                    {
+                        var s0 = newPlan.Setups[0];
+                        Console.WriteLine($"[Regime] {s0.Regime} | {s0.StrategyTag} | conf={s0.Confidence:0.00}");
+                    }
                 }
 
                 _currentPlanJson = newPlanJson;
                 File.WriteAllText(TradePlanFile, _currentPlanJson);
+
+
             }
             return newPlanJson;
         }

@@ -76,10 +76,10 @@ OPGAVE:
         // 2) Validering af nye kandidater (Nu med krav om SL/TP)
         // =========================================================
         public static async Task<string> ValidateCandidateAsync(
-            ChatClient chatClient,
-            ChatSession chatSession,
-            string candidateJson,
-            string customInstructions = "")
+    ChatClient chatClient,
+    ChatSession chatSession,
+    string candidateJson,
+    string customInstructions = "")
         {
             if (string.IsNullOrWhiteSpace(candidateJson))
                 return "{\"setups\":[]}";
@@ -88,52 +88,133 @@ OPGAVE:
             double rsi = 0;
             double stochastic = 0;
 
+            // (valgfrit) lidt ekstra til prompt/debug
+            string direction = "";
+            int spreadPoints = 0;
+            string sessionUtc = "";
+            double erTf1 = 0.0;
+            double atrPctTf1 = 0.0;
+
             try
             {
                 using var doc = JsonDocument.Parse(candidateJson);
                 var root = doc.RootElement;
+
                 if (root.TryGetProperty("symbol", out var sym)) currentSymbol = sym.GetString() ?? "UNKNOWN";
+                if (root.TryGetProperty("direction", out var dir)) direction = dir.GetString() ?? "";
                 if (root.TryGetProperty("rsi", out var rVal)) rsi = rVal.GetDouble();
                 if (root.TryGetProperty("stochastic", out var sVal)) stochastic = sVal.GetDouble();
+                if (root.TryGetProperty("spread_points", out var sp)) spreadPoints = sp.GetInt32();
+
+                if (root.TryGetProperty("context", out var ctx))
+                {
+                    if (ctx.TryGetProperty("session_utc", out var sess)) sessionUtc = sess.GetString() ?? "";
+                    if (ctx.TryGetProperty("er_tf1", out var er)) erTf1 = er.GetDouble();
+                    if (ctx.TryGetProperty("atrpct_tf1", out var ap)) atrPctTf1 = ap.GetDouble();
+                }
             }
-            catch { }
+            catch { /* ignore */ }
 
             string news = NewsManager.GetNewsAsText();
 
-            // Vi gør det klart for GPT at den skal udfylde tallene
-            string systemPrompt = $@"Du er en professionel trading-algoritme for {currentSymbol}.
-Du modtager data fra MT5: RSI: {rsi}, Stochastic: {stochastic}, Nyheder: {news}.
+            // Regime minimum confidence (kan senere gøres config)
+            const double MIN_CONF = 0.60;
 
-REGLER FOR GODKENDELSE:
-1. OVEREXTENDED: Afvis LONG hvis RSI > 70/Stoch > 80. Afvis SHORT hvis RSI < 30/Stoch < 20.
-2. NYHEDER: Afvis hvis High Impact nyheder er tæt på (60 min).
-3. BEREGNING: Hvis du godkender, SKAL du beregne og indsætte logiske priser for 'stopLoss' og 'takeProfit1' baseret på teknisk analyse. De må IKKE være 0.
-4. RISK/REWARD: Minimum RR skal være {MIN_RR}.
+            // Ny system prompt: regime-aware + strategyTag + confidence + transition freeze
+            string systemPrompt = $@"
+Du er en professionel trading-algoritme for {currentSymbol}.
 
-Returner KUN JSON. Udfyld alle felter i 'setups' med rigtige talværdier.";
+Du modtager en kandidat fra MT5 som JSON. JSON indeholder typisk:
+- symbol, direction, rsi, stochastic, spread_points, m1{{...}}
+- context{{ utc_time, utc_hour, session_utc, er_tf1, atrpct_tf1, tf1{{...}}, tf2{{...}} }}
+
+KOMMENDE NYHEDER (fra MT5 kalender):
+{news}
+
+*** VIGTIGT: BRUGERINSTRUKTIONER (hvis sat) ***
+{customInstructions}
+*************************************************
+
+OPGAVE:
+1) Klassificér markedets regime ud fra JSON'en (særligt context):
+   - regime: ""trend"" | ""range"" | ""breakout"" | ""transition"" | ""no_trade""
+   - strategyTag: kort tag for taktik (fx ""trend_pullback"", ""mean_reversion"", ""breakout_retest"")
+   - confidence: 0..1
+
+2) Beslut om kandidaten må godkendes.
+   REGLER:
+   A) OVEREXTENDED (hard rule):
+      - Afvis LONG hvis RSI > 70 eller Stochastic > 80
+      - Afvis SHORT hvis RSI < 30 eller Stochastic < 20
+
+   B) NYHEDER:
+      - Hvis High Impact nyheder er tæt på (indenfor 60 min), så returnér status=""waiting"", action=""none"" (ingen entry).
+
+   C) REGIME / CONFIDENCE:
+      - Hvis regime=""transition"" ELLER confidence < {MIN_CONF.ToString(CultureInfo.InvariantCulture)}:
+        returnér status=""waiting"", action=""none"" (ingen entry).
+      - Hvis regime=""no_trade"": returnér status=""waiting"", action=""none"".
+
+   D) GODKENDT ENTRY:
+      - Hvis du anbefaler entry, så sæt action=""enter"" og status SKAL være ""waiting"" (EA vil forsøge at eksekvere).
+      - Du SKAL beregne og udfylde logiske priser for entryFrom/entryTo/stopLoss/takeProfit1 (de må IKKE være 0).
+      - Minimum Risk/Reward (RR) skal være {MIN_RR.ToString(CultureInfo.InvariantCulture)}.
+      - takeProfit2 kan være 0 hvis ikke brugt.
+
+SVARFORMAT:
+Returnér KUN et gyldigt JSON-objekt i TradePlan-formatet (ingen tekst før/efter), med præcis disse felter:
+
+{{
+  ""symbol"": ""{currentSymbol}"",
+  ""bias"": ""bullish"" | ""bearish"" | ""sideways"",
+  ""overallSummary"": ""kort forklaring inkl. regime/strategy/confidence"",
+  ""setups"": [
+    {{
+      ""id"": ""SETUP_1"",
+      ""direction"": ""long"" | ""short"",
+      ""timeframe"": ""string"",
+      ""entryFrom"": 0.0,
+      ""entryTo"": 0.0,
+      ""stopLoss"": 0.0,
+      ""takeProfit1"": 0.0,
+      ""takeProfit2"": 0.0,
+      ""status"": ""waiting"" | ""active"" | ""closed"",
+      ""action"": ""none"" | ""enter"" | ""move_stop"" | ""take_partial"" | ""close"",
+      ""rationale"": ""string"",
+      ""invalidation"": ""string"",
+      ""regime"": ""trend|range|breakout|transition|no_trade"",
+      ""strategyTag"": ""string"",
+      ""confidence"": 0.0
+    }}
+  ]
+}}
+";
 
             var messages = new List<ChatMessage> {
-                ChatMessage.CreateSystemMessage(systemPrompt),
-                ChatMessage.CreateUserMessage(candidateJson)
-            };
+        ChatMessage.CreateSystemMessage(systemPrompt),
+        ChatMessage.CreateUserMessage(candidateJson)
+    };
 
             ChatCompletion completion = await chatClient.CompleteChatAsync(messages);
             string response = JsonHelper.NormalizeJson(completion.Content[0].Text);
 
-            if (JsonHelper.IsValidJson(response))
-            {
-                var plan = JsonHelper.DeserializeTradePlan(response);
-                if (plan != null && plan.Setups.Any())
-                {
-                    // Sikkerhedsafrunding af de nye forslag fra GPT
-                    var s = plan.Setups[0];
-                    s.StopLoss = Math.Round(s.StopLoss, 5);
-                    s.TakeProfit1 = Math.Round(s.TakeProfit1, 5);
-                    return JsonSerializer.Serialize(plan, new JsonSerializerOptions { WriteIndented = true });
-                }
-            }
+            // 🔒 Safety: aldrig returnér non-JSON (ellers kan EA få junk i tradeplan.json)
+            if (!JsonHelper.IsValidJson(response))
+                return "{\"setups\":[]}";
 
-            return response;
+            var plan = JsonHelper.DeserializeTradePlan(response);
+            if (plan == null || plan.Setups == null || plan.Setups.Count == 0)
+                return "{\"setups\":[]}";
+
+            // Sikkerhedsafrunding af de nye forslag fra GPT
+            var s = plan.Setups[0];
+            s.EntryFrom = Math.Round(s.EntryFrom, 5);
+            s.EntryTo = Math.Round(s.EntryTo, 5);
+            s.StopLoss = Math.Round(s.StopLoss, 5);
+            s.TakeProfit1 = Math.Round(s.TakeProfit1, 5);
+            s.TakeProfit2 = Math.Round(s.TakeProfit2, 5);
+
+            return JsonSerializer.Serialize(plan, new JsonSerializerOptions { WriteIndented = true });
         }
     }
 }

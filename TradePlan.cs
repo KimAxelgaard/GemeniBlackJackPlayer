@@ -30,6 +30,15 @@ namespace OpenAiEATrader
         [JsonPropertyName("timeframe")]
         public string Timeframe { get; set; } = string.Empty; // Initialiseret
 
+        [JsonPropertyName("regime")]
+        public string Regime { get; set; } = string.Empty;   // "trend" | "range" | "breakout" | "transition" | "no_trade"
+
+        [JsonPropertyName("strategyTag")]
+        public string StrategyTag { get; set; } = string.Empty; // "trend_pullback" | "mean_reversion" | "breakout_retest" | ...
+
+        [JsonPropertyName("confidence")]
+        public double Confidence { get; set; }  // 0..1
+
         [JsonPropertyName("entryFrom")]
         public double EntryFrom { get; set; }
 
@@ -75,5 +84,6 @@ namespace OpenAiEATrader
 
         [JsonIgnore]
         public bool IsShort => Direction.Equals("short", StringComparison.OrdinalIgnoreCase);
+
     }
 }

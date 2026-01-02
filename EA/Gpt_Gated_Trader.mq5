@@ -391,6 +391,24 @@ bool GetContextTF(ENUM_TIMEFRAMES tf,
    return true;
 }
 
+double CalcEfficiencyRatio(ENUM_TIMEFRAMES tf, int lookback)
+{
+   double closes[];
+   ArrayResize(closes, lookback + 1);
+   ArraySetAsSeries(closes, true);
+
+   int got = CopyClose(_Symbol, tf, 0, lookback + 1, closes);
+   if(got < lookback + 1) return 0.0;
+
+   double net = MathAbs(closes[0] - closes[lookback]);
+   double sum = 0.0;
+   for(int i=0; i<lookback; i++)
+      sum += MathAbs(closes[i] - closes[i+1]);
+
+   if(sum <= 0.0) return 0.0;
+   return net / sum; // 0..1 (0=chop, 1=trend)
+}
+
 void GetSwingHL(ENUM_TIMEFRAMES tf, int lookbackBars, double &swingHigh, double &swingLow)
 {
    swingHigh = 0.0;
@@ -424,43 +442,107 @@ string BuildCandidateJson(const string direction, const string trigger_reason)
 
    // Hent de seneste lukkede værdier (index 1)
    double rsiPrev   = rsiArr[1];
-   double stochPrev = stochArr[1]; 
-   double momPrev   = momArr[1];
+   double stochPrev = stochArr[1];
+   double momPrev   = momArr[1]; // (ikke brugt i JSON lige nu, men ok at have)
    double macdMainPrev = macdMain[1];
    double macdSigPrev  = macdSignalArr[1];
    double macdHistPrev = macdMainPrev - macdSigPrev;
 
-   double sarPrev   = sarArr[0];
+   // ✅ FIX #1: brug bar 1 (last closed) så PSAR matcher closePrev
+   double sarPrev   = sarArr[1];
    double closePrev = iClose(_Symbol, PERIOD_M1, 1);
    string psarState = (sarPrev < closePrev ? "bull" : "bear");
    double atrM1     = atrArr[1];
 
-   // Hent context fra højere tidsrammer
-   double c1Close, c1EmaF, c1EmaS, c1Rsi, c1Atr;
-   bool c1PriceAbove, c1EmaAlign;
+   // ✅ FIX #2: init værdier så JSON er stabil selv hvis ok1/ok2=false
+   double c1Close=0, c1EmaF=0, c1EmaS=0, c1Rsi=0, c1Atr=0;
+   bool   c1PriceAbove=false, c1EmaAlign=false;
    bool ok1 = GetContextTF(ContextTF1, hEMA1_fast, hEMA1_slow, hRSI1, hATR1_ctx,
                            c1Close, c1EmaF, c1EmaS, c1Rsi, c1Atr, c1PriceAbove, c1EmaAlign);
+
+   double c2Close=0, c2EmaF=0, c2EmaS=0, c2Rsi=0, c2Atr=0;
+   bool   c2PriceAbove=false, c2EmaAlign=false;
+   bool ok2 = GetContextTF(ContextTF2, hEMA2_fast, hEMA2_slow, hRSI2, hATR2_ctx,
+                           c2Close, c2EmaF, c2EmaS, c2Rsi, c2Atr, c2PriceAbove, c2EmaAlign);
+
+   int erLookback = 20;
+   double er_tf1 = CalcEfficiencyRatio(ContextTF1, erLookback);
+
+   double atrpct_tf1 = (ok1 && c1Close > 0.0) ? (c1Atr / c1Close) : 0.0;
+
+   MqlDateTime dt;
+   TimeToStruct(utc_now, dt);
+   int utcHour = dt.hour;
+
+   string sessionUtc = "unknown";
+   if(utcHour >= 22 || utcHour < 7) sessionUtc = "asia";
+   else if(utcHour < 13) sessionUtc = "london";
+   else if(utcHour < 21) sessionUtc = "ny";
+   else sessionUtc = "rollover";
 
    // Byg den komplette JSON-streng
    string j = "{";
    j += "\"symbol\":\"" + _Symbol + "\",";
    j += "\"direction\":\"" + direction + "\",";
-   
+
    // ⭐ Her sendes de rå tal som GPT skal bruge til filteret
    j += "\"rsi\":" + DoubleToString(rsiPrev, 2) + ",";
    j += "\"stochastic\":" + DoubleToString(stochPrev, 2) + ",";
-   
+
    j += "\"trigger_reason\":\"" + trigger_reason + "\",";
    j += "\"bid\":" + DoubleToString(bid, _Digits) + ",";
    j += "\"ask\":" + DoubleToString(ask, _Digits) + ",";
    j += "\"spread_points\":" + IntegerToString((int)spreadPts) + ",";
+
    j += "\"m1\":{";
    j += "\"close_prev\":" + DoubleToString(closePrev, _Digits) + ",";
    j += "\"psar_state\":\"" + psarState + "\",";
    j += "\"macd_hist_prev\":" + DoubleToString(macdHistPrev, 6) + ",";
    j += "\"atr14\":" + DoubleToString(atrM1, _Digits);
+   j += "},";
+
+   // ✅ NEW: context block for regime detection
+   j += "\"context\":{";
+   j += "\"utc_time\":\"" + timeStr + "\",";
+   j += "\"utc_hour\":" + IntegerToString(utcHour) + ",";
+   j += "\"session_utc\":\"" + sessionUtc + "\",";
+
+   j += "\"er_lookback\":" + IntegerToString(erLookback) + ",";
+   j += "\"er_tf1\":" + DoubleToString(er_tf1, 4) + ",";
+   j += "\"atrpct_tf1\":" + DoubleToString(atrpct_tf1, 6) + ",";
+
+   // TF1 snapshot
+   j += "\"tf1\":{";
+   j += "\"tf\":\"" + EnumToString(ContextTF1) + "\",";
+   j += "\"tf_sec\":" + IntegerToString(PeriodSeconds(ContextTF1)) + ",";
+   j += "\"ok\":" + (ok1 ? "true" : "false") + ",";
+   j += "\"close_prev\":" + DoubleToString(c1Close, _Digits) + ",";
+   j += "\"ema_fast_prev\":" + DoubleToString(c1EmaF, _Digits) + ",";
+   j += "\"ema_slow_prev\":" + DoubleToString(c1EmaS, _Digits) + ",";
+   j += "\"ema_spread\":" + DoubleToString((c1EmaF - c1EmaS), _Digits) + ",";
+   j += "\"rsi_prev\":" + DoubleToString(c1Rsi, 2) + ",";
+   j += "\"atr14\":" + DoubleToString(c1Atr, _Digits) + ",";
+   j += "\"price_above_slow\":" + (c1PriceAbove ? "true" : "false") + ",";
+   j += "\"ema_fast_above_slow\":" + (c1EmaAlign ? "true" : "false");
+   j += "},";
+
+   // TF2 snapshot
+   j += "\"tf2\":{";
+   j += "\"tf\":\"" + EnumToString(ContextTF2) + "\",";
+   j += "\"tf_sec\":" + IntegerToString(PeriodSeconds(ContextTF2)) + ",";
+   j += "\"ok\":" + (ok2 ? "true" : "false") + ",";
+   j += "\"close_prev\":" + DoubleToString(c2Close, _Digits) + ",";
+   j += "\"ema_fast_prev\":" + DoubleToString(c2EmaF, _Digits) + ",";
+   j += "\"ema_slow_prev\":" + DoubleToString(c2EmaS, _Digits) + ",";
+   j += "\"ema_spread\":" + DoubleToString((c2EmaF - c2EmaS), _Digits) + ",";
+   j += "\"rsi_prev\":" + DoubleToString(c2Rsi, 2) + ",";
+   j += "\"atr14\":" + DoubleToString(c2Atr, _Digits) + ",";
+   j += "\"price_above_slow\":" + (c2PriceAbove ? "true" : "false") + ",";
+   j += "\"ema_fast_above_slow\":" + (c2EmaAlign ? "true" : "false");
    j += "}";
-   j += "}";
+
+   j += "}"; // end context
+   j += "}"; // end root
 
    return j;
 }
