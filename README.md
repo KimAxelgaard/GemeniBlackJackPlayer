@@ -1,92 +1,179 @@
 # OpenAiTrader
 
-**OpenAiTrader** is a hybrid trading system that combines algorithmic signal detection with AI-powered validation and trade management. It acts as a GPT-controlled evolution of a "Replica" strategy, stripping away grid-trading logic in favor of a single, high-probability trade approach managed by OpenAI's GPT models.
+**OpenAiTrader** is a hybrid trading system that combines deterministic signal detection in MetaTrader 5 with AI-powered validation and trade management via OpenAI.  
+It is designed as a **single-trade, high-probability** “gated” strategy (no grid), where **MT5 only executes when the C# + GPT backend returns a valid `TradePlan`.**
+
+---
 
 ## 🏗 System Architecture
 
-The system consists of two distinct components communicating via a local HTTP server:
+The system consists of two components communicating through a local HTTP server:
 
-### 1. MetaTrader 5 Expert Advisor (Client)
+### 1) MetaTrader 5 Expert Advisor (Client)
 
-The EA acts as the "muscle" of the operation. It handles technical analysis on the M1 timeframe and execution.
+The EA is the “muscle” — it handles chart logic, execution, and broker interaction.
 
-* **Signal Detection:** Scans the M1 chart for BUY/SELL candidates using two strategies:
-* Strategy A: MACD Cross + PSAR + RSI.
-* Strategy B: Momentum + PSAR.
+**Core responsibilities**
+- **Signal Detection (M1):** Scans for BUY/SELL candidates using:
+  - **Strategy A:** MACD Cross + PSAR + RSI filter  
+  - **Strategy B:** Momentum + PSAR confirmation
+- **Candidate Transmission:** When a setup triggers, it sends a compact JSON snapshot to the server:  
+  `POST /candidate`
+- **Execution Loop:** The EA polls the server for the latest plan:  
+  `GET /tradeplan`  
+  Trades are only executed if the plan instructs it (`action="enter"`).
+- **Live Monitoring:** While a trade is active, the EA pushes price updates for runtime plan management:  
+  `POST /`
+- **Feedback Loop:** Sends trade lifecycle status back to the server:  
+  `POST /trade_feedback`  
+  (e.g., when a trade becomes active, or is closed).
 
+**Optional**
+- **News:** The EA can push the MT5 high-impact calendar to the backend:  
+  `POST /calendar`
 
-* **Candidate Transmission:** When a signal is found, it sends a compact JSON snapshot of the market state to the C# server (`POST /candidate`).
-* **Execution Loop:** The EA constantly polls the server (`GET /tradeplan`) for instructions. It only executes trades when a valid `TradePlan` is returned by the AI.
-* **Live Monitoring:** Once a trade is active, the EA pushes price updates to the server every 20 seconds (`POST /`) to allow for real-time management.
-* **Feedback:** Sends trade status updates (Entry, Close, TP/SL hits) back to the server.
+---
 
-### 2. C# Backend & GPT Integration (Server)
+### 2) C# Backend + GPT Integration (Server)
 
-The C# console application acts as the "brain." It hosts a local HTTP server and bridges the gap between MT5 and OpenAI API.
+The C# console application is the “brain” — it hosts the HTTP server and bridges between MT5 and OpenAI.
 
-* **Validation Logic:** Receives the candidate snapshot and prompts GPT to analyze it against higher timeframes (Context) and high-impact news events.
-* **Trade Planning:** If approved, GPT generates a structured `TradePlan` (JSON) containing specific Entry Range, Stop Loss (SL), and Take Profit (TP) levels.
-* **Runtime Management (The "Copilot"):**
-* Receives price feeds every 20 seconds from the active trade.
-* Checks if the price has moved significantly to save API tokens.
-* **Break Even Logic:** If the trade moves **5 pips ITM** (In The Money), it commands the EA to move SL to Break Even.
-* **Trailing Stop:** If the trade continues into profit, it dynamically trails the SL in ~5 pip steps to lock in gains.
+**Core responsibilities**
+- **Candidate Validation (Gating):**
+  - Receives candidate snapshots from MT5.
+  - Applies **hard filters** (e.g., overextended RSI/Stoch) before calling GPT.
+  - Prompts GPT to return a structured `TradePlan` including:
+    - `regime` (trend/range/breakout/transition/no_trade)
+    - `strategyTag` (e.g., trend_pullback / mean_reversion / breakout_retest)
+    - `confidence` (0..1)
+    - Entry zone + SL + TP targets
+- **Runtime Trade Management (“Copilot”):**
+  - Receives price updates from MT5 while a trade is active.
+  - Calls GPT only when price changed enough or time elapsed (token saver).
+  - **Break Even:** moves SL to entry after a defined profit threshold.
+  - **Trailing SL:** trails stop further as profit grows.
+  - Can command trade closure on elevated risk (e.g., major news).
 
+---
 
+## ✅ TradePlan JSON Contract
 
-## 🧠 Chat & Custom Rules (Memory Injection)
+All actions are driven by the `TradePlan` format.
 
-The C# Engine maintains a persistent `ChatSession` stored in `chat_history.json`. This allows the AI to "remember" context and custom rules even after you restart the program.
+Key fields inside `setups[0]`:
+- `status`: `waiting` | `active` | `closed`
+- `action`: `none` | `enter` | `move_stop` | `take_partial` | `close`
+- `entryFrom`, `entryTo`, `stopLoss`, `takeProfit1`, `takeProfit2`
+- `regime`, `strategyTag`, `confidence`
+- `overallSummary` (always filled for explainability)
 
-You can inject new trading rules (e.g., risk management adjustments, bias overrides) dynamically using a `cURL` command to the `/chat` endpoint.
+---
 
-**Example: Telling the AI to avoid trading on Fridays**
-Open your terminal and send a POST request:
+## 🧠 Health Monitor (per `strategyTag`)
 
+The backend includes a **Health Monitor** that tracks performance per `strategyTag` and can **auto-disable** underperforming modules temporarily.
+
+**What it does**
+- Tracks last *N* closed trades (default **50**) per `(symbol + strategyTag)`
+- Computes:
+  - Expectancy in **R-multiples** (avg R)
+  - Win rate, avg win R, avg loss R
+  - Consecutive loss streak
+- Auto-disables a strategyTag if:
+  - **Expectancy** drops below threshold (with enough sample trades), or
+  - **Max consecutive losses** is exceeded
+- Disabled tags are respected in two ways:
+  1. **Injected into GPT prompt** (“don’t choose disabled tags”)
+  2. **Post-check enforcement**: if GPT still selects a disabled tag → forced `waiting/none`
+
+**Health endpoint**
+- `GET /health` → returns JSON snapshot of buckets + disabled states
+
+---
+
+## 🔌 HTTP Endpoints
+
+| Endpoint | Method | Purpose |
+|---|---:|---|
+| `/tradeplan` | GET | EA polls current TradePlan |
+| `/candidate` | POST | EA submits candidate snapshot |
+| `/` | POST | EA sends price ticks while trade active |
+| `/trade_feedback` | POST | EA reports active/closed events |
+| `/calendar` | POST | EA sends high-impact news list (optional) |
+| `/health` | GET | Health monitor snapshot |
+
+---
+
+## 🧠 Chat & Persistent Memory (ChatSession)
+
+The backend maintains a persistent `ChatSession` stored in `chat_history.json`, allowing GPT to keep context across restarts.
+
+### Send custom instructions (chat)
+Use the backend chat endpoint (your server exposes this as `/assistant`).
+
+**Example: Avoid trading Fridays after 12:00 UTC**
 ```bash
-curl -X POST -H "Content-Type: text/plain" -d "System Rule Update: From now on, do not approve any new candidates on Fridays after 12:00 UTC." http://127.0.0.1:8080/chat
-
+curl -X POST -H "Content-Type: text/plain" \
+  -d "System Rule Update: From now on, do not approve any new candidates on Fridays after 12:00 UTC." \
+  http://127.0.0.1:8080/assistant
 ```
 
-**Example: Changing Risk Appetite**
-
+**Example: Tighten approvals**
 ```bash
-curl -X POST -H "Content-Type: text/plain" -d "Update: Be more conservative. Only approve trades where the M15 trend aligns perfectly with the M1 signal." http://127.0.0.1:8080/chat
-
+curl -X POST -H "Content-Type: text/plain" \
+  -d "Update: Be more conservative. Only approve trades where M15 trend aligns perfectly with M1 trigger." \
+  http://127.0.0.1:8080/assistant
 ```
 
-The AI will respond to confirm receipt, and this instruction will be saved in `chat_history.json`, influencing all future decisions.
+These instructions are saved and will influence future decisions.
+
+---
 
 ## 🚀 Workflow
 
-1. **Scanning:** MT5 detects a technical setup on the M1 chart.
-2. **Gating:** The setup is sent to the C# backend. GPT evaluates the setup logic, market structure (Higher TF), and News events.
-* *Rejected:* Returns an empty plan. EA does nothing.
-* *Approved:* Returns a `waiting` plan with entry parameters.
+1. **Scan:** MT5 detects an M1 technical setup.
+2. **Gate:** EA sends candidate JSON to backend (`POST /candidate`).
+   - **Rejected:** backend returns a plan with no entry (or empty setups). EA does nothing.
+   - **Approved:** backend returns `status="waiting"` + `action="enter"` + entry/SL/TP levels.
+3. **Entry:** EA triggers entry when price is within the GPT entry zone.
+4. **Manage:** While trade is active:
+   - EA sends price ticks (`POST /`)
+   - backend updates plan via GPT (break-even / trailing / close)
+   - EA applies updates (SL/TP modifications).
+5. **Feedback:** EA sends lifecycle feedback (`POST /trade_feedback`) so Health Monitor can score strategyTags.
 
-
-3. **Entry:** EA detects price within the AI's entry zone and executes the trade. Status updates to `active`.
-4. **Management:**
-* MT5 sends current price ticks to C#.
-* C# asks GPT: *"Current price is X. Update the plan."*
-* GPT responds: *"Move SL to Y"* (Break Even or Trailing).
-* MT5 receives the update and modifies the order on the broker server.
-
-
+---
 
 ## ⚙️ Configuration
 
-### MetaTrader 5
-
-* **Allow WebRequest:** Add `http://127.0.0.1:8080/` to the allowed URLs in *Tools > Options > Expert Advisors*.
-* **Inputs:**
-* `ServerURL`: Localhost address.
-* `PricePushSeconds`: Frequency of AI checks during active trades (Default: 20s).
-
-
+### MetaTrader 5 (EA)
+- **Allow WebRequest:** Add `http://127.0.0.1:8080/` to:
+  *Tools → Options → Expert Advisors → Allow WebRequest for listed URL*
+- Key inputs:
+  - `ServerURL` (must end with `/`)
+  - `RefreshSeconds` (polling `/tradeplan`)
+  - `PricePushSeconds` (price tick push interval while active)
+  - Spread/news/no-trade window filters (optional)
 
 ### C# Application (`config.json`)
+- `OpenAIApiKey`: Your OpenAI API key (or via `OPENAI_API_KEY` env var)
+- `OpenAIModel`: Recommended `gpt-4o-mini` (fast + cost effective)
+- `HttpPrefix`: Listener address (default `http://127.0.0.1:8080/`)
+- `PriceChangeThreshold`: Minimum price change before calling GPT during runtime updates
+- `Health`: health monitor settings:
+  - `LookbackTrades` (default 50)
+  - `MinTradesToEvaluate` (default 20)
+  - `MinExpectancy`
+  - `MaxConsecutiveLosses`
+  - `DisableHours`
 
-* `OpenAIApiKey`: Your OpenAI API key.
-* `OpenAIModel`: Recommended `gpt-4o-mini` for speed and cost efficiency.
-* `HttpPrefix`: Listener address (Default: `http://127.0.0.1:8080/`).
+---
+
+## 🧪 Quick Test
+
+1. Start the C# server.
+2. Verify endpoints:
+   - `GET http://127.0.0.1:8080/tradeplan`
+   - `GET http://127.0.0.1:8080/health`
+3. Run the EA on XAUUSD M1 (or your symbol), allow WebRequest, and watch logs:
+   - Candidate send → plan update → entry → runtime SL updates → trade feedback.
