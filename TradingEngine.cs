@@ -14,6 +14,14 @@ namespace OpenAiEATrader
         private const double MIN_RR = 1.20;
         private const double MIN_CONF = 0.60;
 
+        private static string NormalizeDirection(string d)
+        {
+            d = (d ?? "").Trim().ToLowerInvariant();
+            if (d == "buy") return "long";
+            if (d == "sell") return "short";
+            return d;
+        }
+
         public static async Task<string> UpdatePlanAsync(
             ChatClient chatClient,
             ChatSession chatSession,
@@ -33,6 +41,7 @@ namespace OpenAiEATrader
             double safeEntry = Math.Round(activeSetup.EntryFrom, 5);
             string entryStr = safeEntry.ToString(CultureInfo.InvariantCulture);
             string currentPriceStr = Math.Round(currentPrice, 5).ToString(CultureInfo.InvariantCulture);
+            activeSetup.Direction = NormalizeDirection(activeSetup.Direction);
 
             string threshold = plan.Symbol.Contains("XAU") ? "0.5 point" : "5 pips (0.00005)";
 
@@ -220,8 +229,27 @@ Returnér KUN et gyldigt TradePlan JSON (ingen tekst før/efter).";
                 return BuildEmptyPlanJson(symbol, "GPT returnerede ikke gyldigt JSON.");
 
             var planOut = JsonHelper.DeserializeTradePlan(response);
-            if (planOut == null || planOut.Setups == null || planOut.Setups.Count == 0)
-                return BuildEmptyPlanJson(symbol, "GPT returnerede ingen setups.");
+            if (planOut == null)
+                return BuildEmptyPlanJson(symbol, "GPT returnerede ikke et TradePlan.");
+
+            if (planOut.Setups == null || planOut.Setups.Count == 0)
+            {
+                // GPT afviser ofte ved at returnere tom/ingen setups -> gør det til et no-trade setup
+                string summary = string.IsNullOrWhiteSpace(planOut.OverallSummary)
+                    ? "GPT afviste kandidaten (ingen setups)."
+                    : planOut.OverallSummary;
+
+                var noTrade = BuildNoTradePlan(
+                    symbol: symbol,
+                    direction: direction,
+                    overallSummary: summary,
+                    regime: "no_trade",
+                    strategyTag: "gpt_rejected",
+                    confidence: 0.0
+                );
+
+                return JsonSerializer.Serialize(noTrade, new JsonSerializerOptions { WriteIndented = true });
+            }
 
             var s0 = planOut.Setups[0];
 
