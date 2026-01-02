@@ -24,11 +24,14 @@ namespace OpenAiEATrader
         private static ChatClient _chatClient = null!;
         private static ChatSession _chatSession = null!;
         private static AppConfig _cfg = null!;
+        private static HealthMonitor _health = null!;
 
         private static async Task Main(string[] args)
         {
             Console.OutputEncoding = Encoding.UTF8;
             _cfg = LoadOrCreateConfig();
+
+            _health = new HealthMonitor(_cfg.Health);
 
             var apiKey = Environment.GetEnvironmentVariable("OPENAI_API_KEY") ?? _cfg.OpenAIApiKey;
             if (string.IsNullOrWhiteSpace(apiKey))
@@ -50,10 +53,12 @@ namespace OpenAiEATrader
                 onManualRefresh: async () => "Refreshed",
                 onChatReceived: async (msg) => await _chatSession.SendAsync(msg),
                 onTradeFeedbackReceived: OnTradeFeedback,
-                onCandidateReceived: OnCandidateReceived
+                onCandidateReceived: OnCandidateReceived,
+                getHealthJson: () => _health.GetSnapshotJson()
             );
 
             Console.WriteLine($"[Server] Lytter på {_cfg.HttpPrefix}");
+            Console.WriteLine($"[Health] Endpoint: {_cfg.HttpPrefix.TrimEnd('/')}/health");
             await server.StartAsync();
         }
 
@@ -79,7 +84,6 @@ namespace OpenAiEATrader
                     {
                         var newPlan = JsonHelper.DeserializeTradePlan(newPlanJson);
 
-                        // --- RETTELSE: VISER TANKERNE I KONSOL VED OPDATERING ---
                         if (newPlan != null && !string.IsNullOrEmpty(newPlan.OverallSummary))
                         {
                             Console.ForegroundColor = ConsoleColor.Cyan;
@@ -115,15 +119,20 @@ namespace OpenAiEATrader
         private static async Task<string> OnCandidateReceived(string json)
         {
             Console.WriteLine("\n[EA] Ny kandidat modtaget...");
-            using (var doc = JsonDocument.Parse(json))
-            {
-                if (doc.RootElement.TryGetProperty("rsi", out var r))
-                    Console.WriteLine($"[Data] Modtaget RSI: {r.GetDouble()}");
-                if (doc.RootElement.TryGetProperty("stochastic", out var s))
-                    Console.WriteLine($"[Data] Modtaget Stoch: {s.GetDouble()}");
-            }
 
-            var newPlanJson = await TradingEngine.ValidateCandidateAsync(_chatClient, _chatSession, json);
+            try
+            {
+                using var doc = JsonDocument.Parse(json);
+                if (doc.RootElement.TryGetProperty("rsi", out var r))
+                    Console.WriteLine($"[Data] RSI: {r.GetDouble():0.00}");
+                if (doc.RootElement.TryGetProperty("stochastic", out var s))
+                    Console.WriteLine($"[Data] Stoch: {s.GetDouble():0.00}");
+            }
+            catch { /* ignore */ }
+
+            var newPlanJson = await TradingEngine.ValidateCandidateAsync(
+                _chatClient, _chatSession, json, healthMonitor: _health, customInstructions: _cfg.CustomInstructionsCandidate ?? ""
+            );
 
             lock (_planLock)
             {
@@ -133,18 +142,18 @@ namespace OpenAiEATrader
                     Console.ForegroundColor = ConsoleColor.Cyan;
                     Console.WriteLine($"[GPT Tanker] {newPlan.OverallSummary}");
                     Console.ResetColor();
-                    if (newPlan?.Setups?.Any() == true)
+
+                    if (newPlan.Setups?.Any() == true)
                     {
                         var s0 = newPlan.Setups[0];
-                        Console.WriteLine($"[Regime] {s0.Regime} | {s0.StrategyTag} | conf={s0.Confidence:0.00}");
+                        Console.WriteLine($"[Plan] regime={s0.Regime} tag={s0.StrategyTag} conf={s0.Confidence:0.00} action={s0.Action} status={s0.Status}");
                     }
                 }
 
                 _currentPlanJson = newPlanJson;
                 File.WriteAllText(TradePlanFile, _currentPlanJson);
-
-
             }
+
             return newPlanJson;
         }
 
@@ -153,22 +162,51 @@ namespace OpenAiEATrader
             lock (_planLock)
             {
                 var plan = JsonHelper.DeserializeTradePlan(_currentPlanJson);
-                if (plan != null)
+                if (plan == null) return Task.CompletedTask;
+
+                var setup = plan.Setups.FirstOrDefault(s => s.Id.Equals(fb.setupId, StringComparison.OrdinalIgnoreCase));
+
+                if (fb.status.Equals("active", StringComparison.OrdinalIgnoreCase))
                 {
-                    if (fb.status.Equals("closed", StringComparison.OrdinalIgnoreCase))
+                    if (setup != null)
                     {
-                        plan.Setups.RemoveAll(s => s.Id.Equals(fb.setupId, StringComparison.OrdinalIgnoreCase) || s.Status.Equals("closed", StringComparison.OrdinalIgnoreCase));
-                        Console.WriteLine($"[System] Handel LUKKET og FJERNET: {fb.setupId}");
+                        // ✅ Record open for health monitor
+                        _health.RecordOpen(
+                            setupId: fb.setupId,
+                            symbol: plan.Symbol,
+                            strategyTag: setup.StrategyTag,
+                            direction: setup.Direction,
+                            entryPrice: fb.price,
+                            stopLossAtEntry: setup.StopLoss
+                        );
+
+                        setup.Status = "active";
+                        Console.WriteLine($"[System] Handel AKTIV: {fb.setupId} tag={setup.StrategyTag} entry={fb.price}");
                     }
                     else
                     {
-                        var setup = plan.Setups.FirstOrDefault(s => s.Id.Equals(fb.setupId, StringComparison.OrdinalIgnoreCase));
-                        if (setup != null) setup.Status = fb.status;
+                        Console.WriteLine($"[Warn] active feedback men setup ikke fundet: {fb.setupId}");
                     }
-                    _currentPlanJson = JsonSerializer.Serialize(plan, new JsonSerializerOptions { WriteIndented = true });
-                    File.WriteAllText(TradePlanFile, _currentPlanJson);
                 }
+                else if (fb.status.Equals("closed", StringComparison.OrdinalIgnoreCase))
+                {
+                    // ✅ Record close for health monitor (beregner R og evt disable)
+                    _health.RecordClose(fb.setupId, fb.price);
+
+                    plan.Setups.RemoveAll(s => s.Id.Equals(fb.setupId, StringComparison.OrdinalIgnoreCase) ||
+                                               s.Status.Equals("closed", StringComparison.OrdinalIgnoreCase));
+
+                    Console.WriteLine($"[System] Handel LUKKET og FJERNET: {fb.setupId} close={fb.price}");
+                }
+                else
+                {
+                    if (setup != null) setup.Status = fb.status;
+                }
+
+                _currentPlanJson = JsonSerializer.Serialize(plan, new JsonSerializerOptions { WriteIndented = true });
+                File.WriteAllText(TradePlanFile, _currentPlanJson);
             }
+
             return Task.CompletedTask;
         }
 
@@ -188,9 +226,15 @@ namespace OpenAiEATrader
             public string HttpPrefix { get; set; } = "http://127.0.0.1:8080/";
             public string OpenAIModel { get; set; } = "gpt-4o-mini";
             public string OpenAIApiKey { get; set; } = "";
+
             public string? SystemPrompt { get; set; } = "Du er en trading-assistent...";
             public string? CustomInstructionsPlanUpdate { get; set; } = "";
+            public string? CustomInstructionsCandidate { get; set; } = "";
+
             public double PriceChangeThreshold { get; set; } = 0.50;
+
+            // ✅ Health config (skrives i config.json)
+            public HealthConfig Health { get; set; } = new HealthConfig();
         }
     }
 }

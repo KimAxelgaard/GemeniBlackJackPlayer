@@ -90,31 +90,13 @@ input bool SendCalendarHourly = false;    // optional: POST /calendar once per h
 //-------------------------
 CTrade trade;
 
-// Indikator handles
-int hStoch = INVALID_HANDLE; 
-
-// Buffere
-double stochArr[];
-
-datetime g_lastPricePush = 0;
-datetime g_lastPlanPoll  = 0;
-
-string   g_rootUrl      = "";
-string   g_lastPlanJson = "";
-datetime g_lastPlanFetch= 0;
-
-datetime g_lastBarTimeM1 = 0;
-datetime g_lastCandidateSent = 0;
-string   g_lastCandidateKey  = "";
-
-datetime g_lastCalendarFetch = 0;
-
 // Indicator handles (M1)
 int hMACD = INVALID_HANDLE;
 int hRSI  = INVALID_HANDLE;
 int hMOM  = INVALID_HANDLE;
 int hSAR  = INVALID_HANDLE;
 int hATR1 = INVALID_HANDLE;
+int hStoch= INVALID_HANDLE;
 
 // Context TF handles
 int hEMA1_fast = INVALID_HANDLE;
@@ -127,17 +109,33 @@ int hEMA2_slow = INVALID_HANDLE;
 int hRSI2      = INVALID_HANDLE;
 int hATR2_ctx  = INVALID_HANDLE;
 
-// Buffers (CHANGED: dynamic arrays to allow ArraySetAsSeries)
+// Buffers (dynamic arrays)
 double macdMain[];
 double macdSignalArr[];
 double rsiArr[];
+double stochArr[];
 double momArr[];
 double sarArr[];
 double atrArr[];
 
+datetime g_lastPricePush = 0;
+datetime g_lastPlanPoll  = 0;
+
+string   g_rootUrl       = "";
+string   g_lastPlanJson  = "";
+datetime g_lastPlanFetch = 0;
+
+datetime g_lastBarTimeM1       = 0;
+datetime g_lastCandidateSent   = 0;
+string   g_lastCandidateKey    = "";
+
+datetime g_lastCalendarFetch = 0;
+
+//+------------------------------------------------------------------+
+//| Price push to server                                              |
+//+------------------------------------------------------------------+
 bool SendPriceUpdateToServer()
 {
-   // Server expects: { "price": ..., "time": "yyyy.MM.dd HH:mm:ss" }  (it accepts both . and -)
    double mid = (SymbolInfoDouble(_Symbol, SYMBOL_BID) + SymbolInfoDouble(_Symbol, SYMBOL_ASK)) * 0.5;
    string t   = TimeToString(TimeTradeServer(), TIME_DATE|TIME_SECONDS);
 
@@ -146,10 +144,8 @@ bool SendPriceUpdateToServer()
    j += "\"time\":\"" + t + "\"";
    j += "}";
 
-   // POST /  => in our HttpPostJson, use empty path
    return HttpPostJson("", j, 5000);
 }
-
 
 //+------------------------------------------------------------------+
 //| Utility: ensure root URL ends with "/"                            |
@@ -197,9 +193,8 @@ string HttpGet(const string path, int timeout_ms=5000)
    int status = WebRequest("GET", fullUrl, NULL, timeout_ms, data, result, headers_out);
    if(status != 200)
    {
-      // do not spam too hard
       if(status != 404)
-        PrintFormat("❌ GET %s failed: status=%d", fullUrl, status);
+         PrintFormat("❌ GET %s failed: status=%d", fullUrl, status);
       return "";
    }
    return CharArrayToString(result);
@@ -345,20 +340,8 @@ bool IsHighImpactNewsSoon()
 }
 
 //+------------------------------------------------------------------+
-//| Levels & context helpers                                          |
+//| Context helpers                                                   |
 //+------------------------------------------------------------------+
-double GetD1High(int shift) { return iHigh(_Symbol, PERIOD_D1, shift); }
-double GetD1Low (int shift) { return iLow (_Symbol, PERIOD_D1, shift); }
-
-double NearestRoundLevel(double price)
-{
-   // For XAUUSD, a 10-dollar round is usually meaningful.
-   // If you want 5 instead, change 10.0 -> 5.0
-   double step = 10.0;
-   double k = MathRound(price / step);
-   return k * step;
-}
-
 bool GetContextTF(ENUM_TIMEFRAMES tf,
                   int hEmaFast, int hEmaSlow, int hRsi, int hAtr,
                   double &closePrev,
@@ -369,7 +352,6 @@ bool GetContextTF(ENUM_TIMEFRAMES tf,
    closePrev = iClose(_Symbol, tf, 1);
    if(closePrev == 0.0) return false;
 
-   // CHANGED: b1 dynamic (fixes ArraySetAsSeries warning)
    double b1[];
    ArrayResize(b1, 2);
    ArraySetAsSeries(b1, true);
@@ -406,26 +388,7 @@ double CalcEfficiencyRatio(ENUM_TIMEFRAMES tf, int lookback)
       sum += MathAbs(closes[i] - closes[i+1]);
 
    if(sum <= 0.0) return 0.0;
-   return net / sum; // 0..1 (0=chop, 1=trend)
-}
-
-void GetSwingHL(ENUM_TIMEFRAMES tf, int lookbackBars, double &swingHigh, double &swingLow)
-{
-   swingHigh = 0.0;
-   swingLow  = 0.0;
-   int bars = Bars(_Symbol, tf);
-   if(bars < lookbackBars + 5) return;
-
-   swingHigh = -DBL_MAX;
-   swingLow  = DBL_MAX;
-
-   for(int i=1; i<=lookbackBars; i++)
-   {
-      double h = iHigh(_Symbol, tf, i);
-      double l = iLow(_Symbol, tf, i);
-      if(h > swingHigh) swingHigh = h;
-      if(l < swingLow)  swingLow  = l;
-   }
+   return net / sum; // 0..1
 }
 
 //+------------------------------------------------------------------+
@@ -440,21 +403,20 @@ string BuildCandidateJson(const string direction, const string trigger_reason)
    datetime utc_now = TimeGMT();
    string timeStr = TimeToString(utc_now, TIME_DATE|TIME_SECONDS);
 
-   // Hent de seneste lukkede værdier (index 1)
+   // last closed values (index 1)
    double rsiPrev   = rsiArr[1];
    double stochPrev = stochArr[1];
-   double momPrev   = momArr[1]; // (ikke brugt i JSON lige nu, men ok at have)
    double macdMainPrev = macdMain[1];
    double macdSigPrev  = macdSignalArr[1];
    double macdHistPrev = macdMainPrev - macdSigPrev;
 
-   // ✅ FIX #1: brug bar 1 (last closed) så PSAR matcher closePrev
+   // ✅ SAR uses bar 1 (last closed) consistently
    double sarPrev   = sarArr[1];
    double closePrev = iClose(_Symbol, PERIOD_M1, 1);
    string psarState = (sarPrev < closePrev ? "bull" : "bear");
    double atrM1     = atrArr[1];
 
-   // ✅ FIX #2: init værdier så JSON er stabil selv hvis ok1/ok2=false
+   // context TF snapshots
    double c1Close=0, c1EmaF=0, c1EmaS=0, c1Rsi=0, c1Atr=0;
    bool   c1PriceAbove=false, c1EmaAlign=false;
    bool ok1 = GetContextTF(ContextTF1, hEMA1_fast, hEMA1_slow, hRSI1, hATR1_ctx,
@@ -467,7 +429,6 @@ string BuildCandidateJson(const string direction, const string trigger_reason)
 
    int erLookback = 20;
    double er_tf1 = CalcEfficiencyRatio(ContextTF1, erLookback);
-
    double atrpct_tf1 = (ok1 && c1Close > 0.0) ? (c1Atr / c1Close) : 0.0;
 
    MqlDateTime dt;
@@ -480,15 +441,11 @@ string BuildCandidateJson(const string direction, const string trigger_reason)
    else if(utcHour < 21) sessionUtc = "ny";
    else sessionUtc = "rollover";
 
-   // Byg den komplette JSON-streng
    string j = "{";
    j += "\"symbol\":\"" + _Symbol + "\",";
-   j += "\"direction\":\"" + direction + "\",";
-
-   // ⭐ Her sendes de rå tal som GPT skal bruge til filteret
+   j += "\"direction\":\"" + direction + "\",";          // ✅ long/short
    j += "\"rsi\":" + DoubleToString(rsiPrev, 2) + ",";
    j += "\"stochastic\":" + DoubleToString(stochPrev, 2) + ",";
-
    j += "\"trigger_reason\":\"" + trigger_reason + "\",";
    j += "\"bid\":" + DoubleToString(bid, _Digits) + ",";
    j += "\"ask\":" + DoubleToString(ask, _Digits) + ",";
@@ -501,17 +458,14 @@ string BuildCandidateJson(const string direction, const string trigger_reason)
    j += "\"atr14\":" + DoubleToString(atrM1, _Digits);
    j += "},";
 
-   // ✅ NEW: context block for regime detection
    j += "\"context\":{";
    j += "\"utc_time\":\"" + timeStr + "\",";
    j += "\"utc_hour\":" + IntegerToString(utcHour) + ",";
    j += "\"session_utc\":\"" + sessionUtc + "\",";
-
    j += "\"er_lookback\":" + IntegerToString(erLookback) + ",";
    j += "\"er_tf1\":" + DoubleToString(er_tf1, 4) + ",";
    j += "\"atrpct_tf1\":" + DoubleToString(atrpct_tf1, 6) + ",";
 
-   // TF1 snapshot
    j += "\"tf1\":{";
    j += "\"tf\":\"" + EnumToString(ContextTF1) + "\",";
    j += "\"tf_sec\":" + IntegerToString(PeriodSeconds(ContextTF1)) + ",";
@@ -526,7 +480,6 @@ string BuildCandidateJson(const string direction, const string trigger_reason)
    j += "\"ema_fast_above_slow\":" + (c1EmaAlign ? "true" : "false");
    j += "},";
 
-   // TF2 snapshot
    j += "\"tf2\":{";
    j += "\"tf\":\"" + EnumToString(ContextTF2) + "\",";
    j += "\"tf_sec\":" + IntegerToString(PeriodSeconds(ContextTF2)) + ",";
@@ -541,14 +494,13 @@ string BuildCandidateJson(const string direction, const string trigger_reason)
    j += "\"ema_fast_above_slow\":" + (c2EmaAlign ? "true" : "false");
    j += "}";
 
-   j += "}"; // end context
-   j += "}"; // end root
-
+   j += "}"; // context
+   j += "}"; // root
    return j;
 }
 
 //+------------------------------------------------------------------+
-//| TradePlan processing (same pattern as your working executor)      |
+//| TradePlan processing                                              |
 //+------------------------------------------------------------------+
 bool SetFillingMode(MqlTradeRequest &req)
 {
@@ -562,7 +514,6 @@ bool SetFillingMode(MqlTradeRequest &req)
 bool SendTradeFeedback(const string setupId, const string status, double price)
 {
    string data = "{\"setupId\":\"" + setupId + "\",\"status\":\"" + status + "\",\"price\":" + DoubleToString(price, _Digits) + "}";
-   StringTrimRight(data);
    return HttpPostJson("trade_feedback", data, 10000);
 }
 
@@ -639,36 +590,46 @@ bool OpenSell_Market(double lots, double sl_price, double tp_price, const string
 }
 
 //+------------------------------------------------------------------+
-//| ManagePosition: Håndterer Stop Loss, Take Profit og Lukning      |
+//| ManagePosition: SL/TP modify + close action                       |
 //+------------------------------------------------------------------+
 void ManagePosition(const string setupId, const string action, double sl, double tp1, double tp2)
 {
    if(!SelectPositionByComment(setupId)) return;
 
+   // ✅ handle close action
+   if(action == "close")
+   {
+      if(trade.PositionClose(_Symbol))
+      {
+         Print("✅ Position ", setupId, ": Closed by plan (action=close).");
+         SendTradeFeedback(setupId, "closed", SymbolInfoDouble(_Symbol, SYMBOL_BID));
+      }
+      else
+      {
+         Print("❌ Close by plan failed: ", trade.ResultRetcode(), " / ", trade.ResultComment());
+      }
+      return;
+   }
+
    double currentSl = PositionGetDouble(POSITION_SL);
-   double currentTp = PositionGetDouble(POSITION_TP);
    double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
    double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
-   
-   // Hent mæglerens minimumsafstand i points
+
    int stopLevel = (int)SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL);
    double minDistance = stopLevel * _Point;
 
    double targetSl = NormalizeDouble(sl, _Digits);
    double targetTp = NormalizeDouble(tp1, _Digits);
 
-   // SIKKERHED: Tjek om SL er for tæt på prisen
    if(PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_SELL)
    {
-      // I en SELL skal SL være mindst 'minDistance' OVER ask-prisen
       if(targetSl > 0 && targetSl < ask + minDistance) {
          Print("⚠ SL for tæt på pris (StopLevel). Skipper modify.");
-         return; 
+         return;
       }
    }
    else // BUY
    {
-      // I en BUY skal SL være mindst 'minDistance' UNDER bid-prisen
       if(targetSl > 0 && targetSl > bid - minDistance) {
          Print("⚠ SL for tæt på pris (StopLevel). Skipper modify.");
          return;
@@ -744,8 +705,9 @@ void ProcessTradePlan(const string json)
 
       if(status == "waiting")
       {
-         // for entry we use TP1 as main TP
-         CheckEntry(setupId, direction, entryFrom, entryTo, sl, tp1);
+         if(action == "enter")
+            CheckEntry(setupId, direction, entryFrom, entryTo, sl, tp1);
+         // else: waiting/none = do nothing
          continue;
       }
 
@@ -765,7 +727,7 @@ void ProcessTradePlan(const string json)
 }
 
 //+------------------------------------------------------------------+
-//| Optional: Calendar push (hourly)                                 |
+//| Optional: Calendar push (hourly)                                  |
 //+------------------------------------------------------------------+
 void SendCalendarUpdate()
 {
@@ -807,23 +769,19 @@ void SendCalendarUpdate()
 }
 
 //+------------------------------------------------------------------+
-//| Strategy: detect candidate on NEW M1 bar                         |
+//| Strategy: update indicators                                       |
 //+------------------------------------------------------------------+
 bool UpdateM1Indicators()
 {
-   // Kopier data for alle indikatorer til deres respektive buffere
    if(CopyBuffer(hMACD, 0, 0, 2, macdMain) < 2) return false;
    if(CopyBuffer(hMACD, 1, 0, 2, macdSignalArr) < 2) return false;
 
    if(CopyBuffer(hRSI, 0, 0, 2, rsiArr) < 2) return false;
-   
-   // ⭐ Henter Stochastic data (K-linjen)
-   if(CopyBuffer(hStoch, 0, 0, 2, stochArr) < 2) return false; 
-
+   if(CopyBuffer(hStoch, 0, 0, 2, stochArr) < 2) return false;
    if(CopyBuffer(hMOM, 0, 0, 2, momArr) < 2) return false;
-   
-   // SAR: vi bruger bar 1 (seneste lukkede bar)
-   if(CopyBuffer(hSAR, 0, 1, 1, sarArr) < 1) return false;
+
+   // ✅ SAR: copy 2 bars so we can use sarArr[1] (last closed) consistently
+   if(CopyBuffer(hSAR, 0, 0, 2, sarArr) < 2) return false;
 
    if(CopyBuffer(hATR1, 0, 0, 2, atrArr) < 2) return false;
 
@@ -839,22 +797,18 @@ bool SpreadOk()
 
 void TrySendCandidateAndRefreshPlan(const string direction, const string reason)
 {
-   // candidate spam protection
    datetime now = TimeCurrent();
    if(g_lastCandidateSent != 0 && (now - g_lastCandidateSent) < CandidateCooldownSeconds)
       return;
 
-   // key prevents duplicates within same bar/time
    datetime barTime = (datetime)iTime(_Symbol, PERIOD_M1, 1);
    string key = direction + "_" + IntegerToString((int)barTime);
    if(key == g_lastCandidateKey) return;
 
-   // Filters on EA side (hard block)
    if(!TradingAllowedNow()) return;
    if(!SpreadOk()) return;
    if(IsHighImpactNewsSoon()) return;
 
-   // Send candidate snapshot
    string payload = BuildCandidateJson(direction, reason);
    if(!HttpPostJson("candidate", payload, 10000))
       return;
@@ -864,7 +818,6 @@ void TrySendCandidateAndRefreshPlan(const string direction, const string reason)
 
    PrintFormat("📨 Candidate sent: %s (%s)", direction, reason);
 
-   // Pull updated plan immediately
    string plan = HttpGet("tradeplan", 5000);
    if(plan != "" && plan != g_lastPlanJson)
    {
@@ -876,10 +829,7 @@ void TrySendCandidateAndRefreshPlan(const string direction, const string reason)
 }
 
 //+------------------------------------------------------------------+
-//| Timer: poll tradeplan (for management)                           |
-//+------------------------------------------------------------------+
-//+------------------------------------------------------------------+
-//| Timer: poll tradeplan (for management)                           |
+//| Timer: poll tradeplan + safety checks                             |
 //+------------------------------------------------------------------+
 void OnTimer()
 {
@@ -887,8 +837,7 @@ void OnTimer()
 
    datetime now = TimeCurrent();
 
-   // 1) SIKKERHEDS-CHECK: Hvis vi har en plan der siger 'active', 
-   // men positionen er væk i MT5, så send feedback med det samme!
+   // Safety check: plan says active, but position missing -> send closed feedback
    if(g_lastPlanJson != "")
    {
       JSONParser parser;
@@ -899,22 +848,25 @@ void OnTimer()
          if(setups != NULL && setups.IsArray() && setups.ArraySize() > 0)
          {
             JSONValue *setup = setups.ArrayGet(0);
-            string setupId="", status="";
-            setup.GetString("id", setupId);
-            setup.GetString("status", status);
-
-            if(status == "active" && !SelectPositionByComment(setupId))
+            if(setup != NULL && setup.IsObject())
             {
-               Print("🚨 Position for ", setupId, " er forsvundet. Sender 'closed' feedback.");
-               SendTradeFeedback(setupId, "closed", SymbolInfoDouble(_Symbol, SYMBOL_BID));
-               g_lastPlanJson = ""; // Nulstil lokalt så vi ikke spammer
+               string setupId="", status="";
+               setup.GetString("id", setupId);
+               setup.GetString("status", status);
+
+               if(status == "active" && !SelectPositionByComment(setupId))
+               {
+                  Print("🚨 Position for ", setupId, " er forsvundet. Sender 'closed' feedback.");
+                  SendTradeFeedback(setupId, "closed", SymbolInfoDouble(_Symbol, SYMBOL_BID));
+                  g_lastPlanJson = "";
+               }
             }
          }
          delete root;
       }
    }
 
-   // 2) Poll tradeplan (Eksisterende logik)
+   // Poll tradeplan
    if(g_lastPlanPoll == 0 || (now - g_lastPlanPoll) >= RefreshSeconds)
    {
       g_lastPlanPoll = now;
@@ -927,7 +879,7 @@ void OnTimer()
       }
    }
 
-   // 3) Push price (Eksisterende logik)
+   // Push price while in trade
    if(SendPriceWhileInTrade && HasActiveTrade())
    {
       if(g_lastPricePush == 0 || (now - g_lastPricePush) >= PricePushSeconds)
@@ -939,16 +891,14 @@ void OnTimer()
 }
 
 //+------------------------------------------------------------------+
-//| Trade transaction: Denne SKAL være en top-level funktion         |
+//| Trade transaction: send closed feedback                           |
 //+------------------------------------------------------------------+
 void OnTradeTransaction(const MqlTradeTransaction& trans,
                         const MqlTradeRequest& request,
                         const MqlTradeResult& result)
 {
-   // Vi lytter kun på deals (faktiske handler)
    if(trans.type != TRADE_TRANSACTION_DEAL_ADD) return;
 
-   // Vi tjekker om det er en "OUT" deal (altså en lukning)
    if(HistoryDealSelect(trans.deal))
    {
       long entry = HistoryDealGetInteger(trans.deal, DEAL_ENTRY);
@@ -965,7 +915,6 @@ void OnTradeTransaction(const MqlTradeTransaction& trans,
    }
 }
 
-
 //+------------------------------------------------------------------+
 //| Init / Deinit / Tick                                             |
 //+------------------------------------------------------------------+
@@ -977,13 +926,15 @@ int OnInit()
    trade.SetDeviationInPoints((ulong)Slippage);
 
    // Create indicator handles (M1)
-   hMACD = iMACD(_Symbol, PERIOD_M1, MACDFast, MACDSlow, MACDSignal, PRICE_CLOSE);
-   hRSI  = iRSI(_Symbol, PERIOD_M1, RSIPeriod, PRICE_CLOSE);
-   hMOM  = iMomentum(_Symbol, PERIOD_M1, MomentumPeriod, PRICE_CLOSE);
-   hSAR  = iSAR(_Symbol, PERIOD_M1, PSARStep, PSARMax);
-   hATR1 = iATR(_Symbol, PERIOD_M1, ATRPeriod);
+   hMACD  = iMACD(_Symbol, PERIOD_M1, MACDFast, MACDSlow, MACDSignal, PRICE_CLOSE);
+   hRSI   = iRSI(_Symbol, PERIOD_M1, RSIPeriod, PRICE_CLOSE);
+   hMOM   = iMomentum(_Symbol, PERIOD_M1, MomentumPeriod, PRICE_CLOSE);
+   hSAR   = iSAR(_Symbol, PERIOD_M1, PSARStep, PSARMax);
+   hATR1  = iATR(_Symbol, PERIOD_M1, ATRPeriod);
+   hStoch = iStochastic(_Symbol, PERIOD_M1, 5, 3, 3, MODE_SMA, STO_LOWHIGH);
 
-   if(hMACD==INVALID_HANDLE || hRSI==INVALID_HANDLE || hMOM==INVALID_HANDLE || hSAR==INVALID_HANDLE || hATR1==INVALID_HANDLE)
+   if(hMACD==INVALID_HANDLE || hRSI==INVALID_HANDLE || hMOM==INVALID_HANDLE ||
+      hSAR==INVALID_HANDLE  || hATR1==INVALID_HANDLE || hStoch==INVALID_HANDLE)
    {
       Print("❌ Failed to create M1 indicator handles.");
       return INIT_FAILED;
@@ -1008,17 +959,19 @@ int OnInit()
       return INIT_FAILED;
    }
 
-   // CHANGED: allocate + set series on global buffers (fixes warnings 790-795)
+   // Allocate + series on buffers
    ArrayResize(macdMain, 2);
    ArrayResize(macdSignalArr, 2);
    ArrayResize(rsiArr, 2);
+   ArrayResize(stochArr, 2);
    ArrayResize(momArr, 2);
-   ArrayResize(sarArr, 1);
+   ArrayResize(sarArr, 2);     // ✅ 2 bars now
    ArrayResize(atrArr, 2);
 
    ArraySetAsSeries(macdMain, true);
    ArraySetAsSeries(macdSignalArr, true);
    ArraySetAsSeries(rsiArr, true);
+   ArraySetAsSeries(stochArr, true);
    ArraySetAsSeries(momArr, true);
    ArraySetAsSeries(sarArr, true);
    ArraySetAsSeries(atrArr, true);
@@ -1026,17 +979,12 @@ int OnInit()
    // Prime bar time
    g_lastBarTimeM1 = (datetime)iTime(_Symbol, PERIOD_M1, 0);
 
-   //EventSetTimer(MathMax(5, RefreshSeconds)); // avoid 0/too low
-   EventSetTimer(1);  // 1-sec heartbeat, we throttle actions ourselves
+   EventSetTimer(1);  // 1-sec heartbeat
    g_lastPlanPoll  = 0;
    g_lastPricePush = 0;
 
    Print("✅ GPT_Gated_Trader started. RootURL=", g_rootUrl);
 
-   hStoch = iStochastic(_Symbol, PERIOD_M1, 5, 3, 3, MODE_SMA, STO_LOWHIGH);
-   ArrayResize(stochArr, 2); 
-   ArraySetAsSeries(stochArr, true);
-   
    // Optional: initial calendar push
    SendCalendarUpdate();
 
@@ -1047,12 +995,12 @@ void OnDeinit(const int reason)
 {
    EventKillTimer();
 
-   // release handles
-   if(hMACD!=INVALID_HANDLE) IndicatorRelease(hMACD);
-   if(hRSI!=INVALID_HANDLE)  IndicatorRelease(hRSI);
-   if(hMOM!=INVALID_HANDLE)  IndicatorRelease(hMOM);
-   if(hSAR!=INVALID_HANDLE)  IndicatorRelease(hSAR);
-   if(hATR1!=INVALID_HANDLE) IndicatorRelease(hATR1);
+   if(hMACD!=INVALID_HANDLE)  IndicatorRelease(hMACD);
+   if(hRSI!=INVALID_HANDLE)   IndicatorRelease(hRSI);
+   if(hMOM!=INVALID_HANDLE)   IndicatorRelease(hMOM);
+   if(hSAR!=INVALID_HANDLE)   IndicatorRelease(hSAR);
+   if(hATR1!=INVALID_HANDLE)  IndicatorRelease(hATR1);
+   if(hStoch!=INVALID_HANDLE) IndicatorRelease(hStoch);
 
    if(hEMA1_fast!=INVALID_HANDLE) IndicatorRelease(hEMA1_fast);
    if(hEMA1_slow!=INVALID_HANDLE) IndicatorRelease(hEMA1_slow);
@@ -1067,11 +1015,11 @@ void OnDeinit(const int reason)
 
 void OnTick()
 {
-   // 1) Always process the latest plan on tick (fast reaction)
+   // 1) Process the latest plan on tick
    if(g_lastPlanJson != "")
       ProcessTradePlan(g_lastPlanJson);
 
-   // 2) Only look for NEW M1 bar triggers when we have no active position for this EA
+   // 2) Only look for new entries if no active position
    if(HasActiveTrade())
       return;
 
@@ -1079,57 +1027,52 @@ void OnTick()
    if(bar0 == 0) return;
 
    if(bar0 == g_lastBarTimeM1)
-      return; // not a new bar
+      return;
 
-   // new bar formed
    g_lastBarTimeM1 = bar0;
 
-   // Update indicator buffers
    if(!UpdateM1Indicators())
       return;
 
-   // M1 trigger evaluation on last closed bar (index 1)
+   // Evaluate on last closed bar (index 1)
    double rsiPrev = rsiArr[1];
    double momPrev = momArr[1];
 
    bool momBull = (momPrev > MomentumTrigger);
    bool momBear = (momPrev < MomentumTrigger);
 
-   // MACD cross using [1] and [0] (previous close and current forming)
-   // To be consistent with bar-close logic, we’ll use [1] vs [0] as in your EA.
    bool macdCrossUp   = (macdMain[1] < macdSignalArr[1] && macdMain[0] > macdSignalArr[0]);
    bool macdCrossDown = (macdMain[1] > macdSignalArr[1] && macdMain[0] < macdSignalArr[0]);
 
    double closePrev = iClose(_Symbol, PERIOD_M1, 1);
-   double sarPrev   = sarArr[0];
+   double sarPrev   = sarArr[1];  // ✅ last closed
 
    bool psarBull = (sarPrev < closePrev);
    bool psarBear = (sarPrev > closePrev);
 
-   // Apply core filters before even sending
    if(!TradingAllowedNow()) return;
    if(!SpreadOk()) return;
    if(IsHighImpactNewsSoon()) return;
 
-   // BUY candidate
+   // BUY candidate -> send "long"
    if((psarBull && macdCrossUp && rsiPrev > RsiTrigger) || (momBull && psarBull))
    {
       string reason = (psarBull && macdCrossUp && rsiPrev > RsiTrigger)
                       ? "M1 MACD cross UP + PSAR bull + RSI>trigger"
                       : "M1 Momentum bull + PSAR bull";
 
-      TrySendCandidateAndRefreshPlan("BUY", reason);
+      TrySendCandidateAndRefreshPlan("long", reason);
       return;
    }
 
-   // SELL candidate
+   // SELL candidate -> send "short"
    if((psarBear && macdCrossDown && rsiPrev < RsiTrigger) || (momBear && psarBear))
    {
       string reason = (psarBear && macdCrossDown && rsiPrev < RsiTrigger)
                       ? "M1 MACD cross DOWN + PSAR bear + RSI<trigger"
                       : "M1 Momentum bear + PSAR bear";
 
-      TrySendCandidateAndRefreshPlan("SELL", reason);
+      TrySendCandidateAndRefreshPlan("short", reason);
       return;
    }
 }

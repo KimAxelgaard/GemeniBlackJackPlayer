@@ -9,7 +9,6 @@ using System.Threading.Tasks;
 
 namespace OpenAiEATrader
 {
-    // Feedback fra MT5 EA (trade opened / closed)
     public class TradeFeedback
     {
         public string setupId { get; set; } = string.Empty;
@@ -17,9 +16,6 @@ namespace OpenAiEATrader
         public double price { get; set; }
     }
 
-    /// <summary>
-    /// HTTP API mellem MT5 EA og C# / GPT
-    /// </summary>
     public class HttpPriceServer
     {
         private readonly string _prefix;
@@ -30,8 +26,10 @@ namespace OpenAiEATrader
         private readonly Func<string, Task<string>> _onChatReceived;
         private readonly Func<TradeFeedback, Task> _onTradeFeedbackReceived;
 
-        // ⭐ VIGTIG: kandidat → GPT → TradePlan
         private readonly Func<string, Task<string>>? _onCandidateReceived;
+
+        // ✅ NEW: health snapshot
+        private readonly Func<string>? _getHealthJson;
 
         public HttpPriceServer(
             string prefix,
@@ -40,7 +38,8 @@ namespace OpenAiEATrader
             Func<Task<string>> onManualRefresh,
             Func<string, Task<string>> onChatReceived,
             Func<TradeFeedback, Task> onTradeFeedbackReceived,
-            Func<string, Task<string>>? onCandidateReceived = null)
+            Func<string, Task<string>>? onCandidateReceived = null,
+            Func<string>? getHealthJson = null)
         {
             _prefix = prefix;
             _onPriceReceived = onPriceReceived;
@@ -49,6 +48,7 @@ namespace OpenAiEATrader
             _onChatReceived = onChatReceived;
             _onTradeFeedbackReceived = onTradeFeedbackReceived;
             _onCandidateReceived = onCandidateReceived;
+            _getHealthJson = getHealthJson;
         }
 
         public async Task StartAsync()
@@ -105,9 +105,15 @@ namespace OpenAiEATrader
 
                 Console.WriteLine($"[HTTP INCOMING] {request.HttpMethod} {path}");
 
-                // ---------------------------------------------------------
+                // ✅ GET /health
+                if (request.HttpMethod == "GET" && path == "/health")
+                {
+                    string json = _getHealthJson?.Invoke() ?? "{\"ok\":false,\"error\":\"health not configured\"}";
+                    await WriteJsonAsync(ctx.Response, 200, json);
+                    return;
+                }
+
                 // GET /tradeplan
-                // ---------------------------------------------------------
                 if (request.HttpMethod == "GET" && (path == "/tradeplan" || path == ""))
                 {
                     string json = _getCurrentPlanJson?.Invoke() ?? "";
@@ -118,9 +124,7 @@ namespace OpenAiEATrader
                     return;
                 }
 
-                // ---------------------------------------------------------
-                // GET /refresh (manual)
-                // ---------------------------------------------------------
+                // GET /refresh
                 if (request.HttpMethod == "GET" && path == "/refresh")
                 {
                     string newJson = await _onManualRefresh();
@@ -128,9 +132,7 @@ namespace OpenAiEATrader
                     return;
                 }
 
-                // ---------------------------------------------------------
-                // POST /assistant (chat med GPT)
-                // ---------------------------------------------------------
+                // POST /assistant
                 if (request.HttpMethod == "POST" && path == "/assistant")
                 {
                     string input = await ReadBodyAsync(request);
@@ -139,9 +141,7 @@ namespace OpenAiEATrader
                     return;
                 }
 
-                // ---------------------------------------------------------
-                // ⭐ POST /candidate  → HER SKER GODKENDELSE
-                // ---------------------------------------------------------
+                // POST /candidate
                 if (request.HttpMethod == "POST" && path == "/candidate")
                 {
                     string candidateJson = await ReadBodyAsync(request);
@@ -157,9 +157,7 @@ namespace OpenAiEATrader
                     return;
                 }
 
-                // ---------------------------------------------------------
                 // POST /trade_feedback
-                // ---------------------------------------------------------
                 if (request.HttpMethod == "POST" && path == "/trade_feedback")
                 {
                     string body = await ReadBodyAsync(request);
@@ -176,9 +174,7 @@ namespace OpenAiEATrader
                     return;
                 }
 
-                // ---------------------------------------------------------
                 // POST /calendar
-                // ---------------------------------------------------------
                 if (request.HttpMethod == "POST" && path == "/calendar")
                 {
                     string json = await ReadBodyAsync(request);
@@ -195,9 +191,7 @@ namespace OpenAiEATrader
                     return;
                 }
 
-                // ---------------------------------------------------------
-                // POST /  (price tick – valgfrit)
-                // ---------------------------------------------------------
+                // POST /  (price tick)
                 if (request.HttpMethod == "POST" && path == "")
                 {
                     string body = await ReadBodyAsync(request);
