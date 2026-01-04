@@ -177,3 +177,4 @@ These instructions are saved and will influence future decisions.
    - `GET http://127.0.0.1:8080/health`
 3. Run the EA on XAUUSD M1 (or your symbol), allow WebRequest, and watch logs:
    - Candidate send → plan update → entry → runtime SL updates → trade feedback.
+# GemeniBlackJackPlayer
